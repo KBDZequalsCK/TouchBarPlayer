@@ -1,0 +1,5 @@
+.DS_Store
+TouchBarPlayer.app/
+*.dSYM/
+*.zip
+build/
