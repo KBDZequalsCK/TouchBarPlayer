@@ -43,6 +43,7 @@ clang -arch x86_64 -arch arm64 \
     -O2 -Wall -Wextra \
     -fobjc-arc -mmacosx-version-min=11.0 \
     -framework Cocoa \
+    -framework QuartzCore \
     -o "$CONTENTS/MacOS/$APP_NAME" main.m
 
 if security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$IDENTITY\""; then

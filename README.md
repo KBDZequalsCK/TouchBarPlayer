@@ -2,7 +2,7 @@
 
 **Control web video from the Touch Bar on macOS.**
 
-TouchBarPlayer puts previous/next episode, skip back/forward 10 seconds, play/pause and playback speed on the Touch Bar, and adds a menu bar panel with artwork, title and a draggable progress bar.
+TouchBarPlayer puts previous/next episode, skip back/forward 10 seconds, play/pause and playback speed on the Touch Bar, and adds a menu bar panel with artwork, title, a draggable progress bar and synced lyrics with karaoke highlighting.
 
 [简体中文](README.zh-CN.md)
 
@@ -21,26 +21,32 @@ Playback speed, episode switching and artwork fallback are done by evaluating Ja
 ### Touch Bar
 
 ```
-[ ◀◀ ]   [ −10s ]   [ ▶/❚❚ ]   [ +10s ]   [ ▶▶ ]        [ 1.0x ]
+[ ◀◀ ]  [ −10s ]  [ ▶/❚❚ ]  [ +10s ]  [ ▶▶ ]  [ ♪ 故事的小黄花 · karaoke line ]  [ 1.0x ]
 ```
 
+- Synced lyric line on the Touch Bar (toggle with **Show Lyrics on Touch Bar**). When the toggle is on and media is present, the lyric slot stays reserved: it shows a `♪` while lyrics are loading (or when none match) and switches to the current line in place, without re-mounting the bar and causing a flicker. Sung characters fill in karaoke style, driven by Core Animation keyframes (per-character times come from enhanced-LRC `<mm:ss.xx>` tags when present, otherwise the line duration is split evenly)
 - Previous episode / next episode
 - Skip back 10 seconds / skip forward 10 seconds
-- Play / pause (the icon flips immediately, without waiting for the system)
+- Play / pause (the icon flips immediately, without waiting for the system; if playback never actually starts — e.g. a subscription-only song — the next sync flips it back to paused and the lyrics stop scrolling)
 - Speed cycle: `1 → 1.25 → 1.5 → 2 → 0.5 → 0.75 → 1`; the button shows the current rate and follows changes made inside the page within about 2 seconds
 - Live streams keep the control bar even without a duration; seek buttons are disabled
-- Non-browser media (Music, Podcasts, …) disables speed and episode buttons so background browsers are never controlled by accident
-- Controls are centred as a group, with the speed button on the right
+- For non-browser media (Music, Podcasts, …) the speed button is disabled; previous/next still work, routed to the system media command instead of page buttons, so background browsers are never touched by accident
+- When Show Lyrics on Touch Bar is on and media is present, transport buttons sit on the left and the middle is reserved for the lyric slot (a `♪` shows until lyrics arrive); with lyrics off they spread out centered with wide spacing. The speed button stays at the right edge
 - Every control has a VoiceOver label
 - Optional Control Strip icon: while **Show Control Bar on Touch Bar** is checked, the icon stays in the Control Strip. Tap it to bring back the full bar. The close box on the bar only minimizes it; it does not turn the main switch off. Unchecking the menu item removes both the bar and the icon. A manual minimize lasts only until the current video ends
 
 ### Menu bar panel
 
 - Left-click the menu bar icon to toggle the media panel; click elsewhere and it closes. Left-clicking never changes the Touch Bar state
-- Right-click for the menu: **Show Control Bar on Touch Bar**, **Only When Browser Is Frontmost**, **Auto-Sync Speed from Page**, **Playback Speed**, **Page Control Setup…**, **Open Log**, **About**, **Quit**
+- Right-click for the menu: **Show Control Bar on Touch Bar**, **Only When Browser Is Frontmost**, **Auto-Sync Speed from Page**, **Show Lyrics on Touch Bar**, **Convert Lyrics to Simplified Chinese**, **Lyrics Sources**, **Lyrics Delay (This Song)**, **Global Offset (All Songs)**, **Playback Speed**, **Page Control Setup…**, **Open Log**, **About**, **Quit**
 - **Show Control Bar on Touch Bar** is the master switch and is remembered across launches
+- **Show Lyrics on Touch Bar** toggles the lyric line in the bar; the setting is remembered
+- **Convert Lyrics to Simplified Chinese** is on by default; lyrics from LRCLIB, NetEase and QQ Music are converted before display, and turning it off keeps the original traditional text
+- **Lyrics Sources** manages the providers: the menu title shows the current lookup order, and each source has a submenu where **Enabled** turns it on or off and **Move Up** / **Move Down** changes its position. Changes are saved and re-run the lookup for the current song immediately
+- **Lyrics Delay (This Song)** and **Global Offset (All Songs)** are inline rows right in the right-click menu: type an exact value in seconds and press Return, or click the stepper (each click ±0.05 s); range ±30 s. The value applies immediately, so you can keep the menu open and fine-tune while watching the lyrics. The per-song delay is remembered by artist and title and reapplied automatically when the track comes back
+- **Global Offset (All Songs)** applies to every song at once; per-song delays are added on top, and changing the global value rebases the saved per-song values so what each song currently sounds like does not change. Use it when one player reports its position consistently ~1 s late (or early) for all tracks, for example players that publish a single now-playing anchor per track with `ElapsedTime` stuck at 0 (YesPlayMusic and some Electron/Flutter players do this). Set it once instead of fixing every song by hand
 - **Playback Speed** lets you jump directly to 0.5x–2.5x instead of cycling
-- Panel contents: artwork, title, draggable progress bar, elapsed/total time, five transport buttons and a speed button. Media without a duration shows `LIVE`
+- Panel contents: artwork, title, synced lyrics (previous line, current line with karaoke fill, next line), draggable progress bar, elapsed/total time, five transport buttons and a speed button. Media without a duration shows `LIVE`
 - Click the artwork to jump to the tab that owns the Now Playing session. The app first matches the tab title, then reads each tab's `mediaSession` title, then falls back to the most likely video (playing first, then started-but-paused). If nothing matches, it only brings the browser to the front. Repeated clicks cancel queued scans, so only the latest request runs
 - The panel and the Touch Bar share the same handlers, so any action is reflected in both places
 
@@ -49,6 +55,7 @@ Playback speed, episode switching and artwork fallback are done by evaluating Ja
 - Playback state, duration, position and artwork come from the macOS private framework `MediaRemote`, driven by its Now Playing change notifications
 - Speed, previous/next episode and artwork fallback are executed as JavaScript in the target browser through Apple events
 - Same-origin iframes are searched recursively, so players embedded in iframes work too
+- Synced lyrics come from [LRCLIB](https://lrclib.net), [NetEase Cloud Music](https://music.163.com) and QQ Music, looked up in that order by default; reorder or disable sources in the **Lyrics Sources** menu. Lookups use the title, artist and duration from Now Playing and only run when the track changes; parsed lyrics stay in memory for the session. Traditional Chinese is converted to simplified before display by default. If no enabled source has a good match, the panel collapses its lyric area instead of leaving a placeholder behind. When a web video publishes no title through Now Playing, the panel falls back to the page's media session title, meta og:title or document title
 
 Verified sites: Bilibili, Vidhub and Douyin. Other sites that use a standard `<video>` element generally work.
 
@@ -115,7 +122,8 @@ If no identity is found, the script falls back to an ad-hoc signature. macOS the
 ## How it works
 
 - UI updates are driven by Now Playing notifications: a change in media info, source app or play state schedules a debounced query (at least 120 ms apart, and at least 500 ms after the previous query). If the notification API is unavailable, polling takes over
-- Adaptive polling: 1 s while the menu panel is open; 2 s while the bar is visible and playing; 4 s while paused; 5 s otherwise
+- Adaptive polling: 0.5 s while the menu panel is open; 2 s while the bar is visible and playing; 4 s while paused; 5 s otherwise
+- Playback position is interpolated between Now Playing updates using the last known rate (the page rate when speed sync is on). Lyric highlighting is driven by a Core Animation keyframe animation installed once per line, so the render server interpolates it at display refresh instead of redrawing every frame. Line changes are scheduled precisely with a one-shot timer, and a 10 Hz timer only picks the line and checks for drift. Reported positions within a 0.35 s tolerance keep the local interpolation, so late Now Playing reports do not yank the lyrics and progress bar around. The open panel's progress bar and time labels are redrawn ten times a second, so they advance smoothly even though the system only reports every 1–5 s
 - MediaRemote queries have a 2 s timeout and retry; late callbacks are discarded by generation. Source queries have the same protection and only clear the source after 5 consecutive misses
 - Artwork is decoded in the background into a 256 px thumbnail and deduplicated by data length plus first/last bytes. The old cover is cleared immediately when the video changes. Page fallback uses `video.poster` or `og:image`, follows the page origin as Referer, accepts images only, and caps downloads at 5 MB. Fallback downloads use an ephemeral URL session, so they are not written to the app's disk cache
 - The bar is mounted through the `NSTouchBar` system-modal API with flexible spaces; the Control Strip icon uses the same private `DFRFoundation` interface as Pock/TouchSwitcher-style tools
@@ -128,12 +136,15 @@ If no identity is found, the script falls back to an ad-hoc signature. macOS the
 - Artwork click matching: tab title first (exact, then two-way contains), then `navigator.mediaSession.metadata.title`, then video state (playing > started-but-paused). Non-http(s) pages are skipped; each page has a 2 s timeout and the whole scan has a 10 s timeout
 - Some sites (for example Douyin autoplay) always report `PlaybackRate = 0`. In that case the app reads `video.paused` from the page. While paused, probes back off from 5 → 10 → 20 → 30 seconds and reset as soon as anything changes
 - Live or duration-less media is kept as long as it has a title. The progress area shows `LIVE`, and seek buttons are disabled
-- Non-browser media disables the speed and episode buttons; the play button only follows whether media exists
+- Non-browser media disables the speed button only; previous/next track fall back to the system media command, so Music, Podcasts and similar apps can be switched without touching any background browser
+- Lyrics pipeline: each track change walks the sources in the **Lyrics Sources** order. Each source first searches with "artist + cleaned title", then title only, then the raw title; a source is only skipped after all queries miss. Candidates are scored by title similarity (full title, cleaned title and bracketed aliases all participate), artist and duration proximity, and accepted only above a high threshold. LRC supports `[offset:]` and enhanced per-word `<mm:ss.xx>` tags; without word tags the line duration is split evenly across characters, and widths are measured from prefix text layout so proportional fonts stay aligned. Parsed lyrics are cached per track in memory, and misses are not retried for 10 minutes; changing the source settings clears the current track's records and re-looks it up immediately. The current line is found by binary search on the interpolated position plus the per-song delay; the panel shows previous/current/next lines and the Touch Bar shows the current line only. Karaoke fill uses a highlighted text overlay clipped by a width mask: a `CAKeyframeAnimation` drives the mask width from the per-character times and widths, so the highlight reaches each character exactly on time. Pausing removes the animation and freezes at the current progress; resuming or seeking installs a fresh animation from the new position. The next line switch is scheduled precisely from the remaining time, stale schedules are invalidated by a token, and the 10 Hz timer only re-anchors when the position drifts more than 0.5 s from the animation anchor
+- Titles are cleaned before matching (bracketed tags, `【】`, `4K`/`MV`/`official`-style noise), with fallbacks that try split forms such as `artist - title`; a 0.6 s debounce and a generation counter drop stale results when tracks change quickly
 
 ## Resource usage
 
 - Memory: about 19 MB at idle, and about 27 MB after the menu panel has been opened once (panel views stay alive). Measured on an Intel Mac running macOS 13.7.8
-- Disk: the app writes its log to `~/Library/Logs/TouchBarPlayer.log` with mode `0600`, truncated on every launch. The three menu switches are stored in `NSUserDefaults`. Fallback artwork downloads use an ephemeral session and do not enter a disk cache. The log handle stays open and flushes per line; **Open Log** in the menu opens it directly. The first line records version and build time
+- Disk: the app writes its log to `~/Library/Logs/TouchBarPlayer.log` with mode `0600`, truncated on every launch. The menu switches and per-song lyric delays are stored in `NSUserDefaults`. Fallback artwork downloads use an ephemeral session and do not enter a disk cache. The log handle stays open and flushes per line; **Open Log** in the menu opens it directly. The first line records version and build time
+- Network: lyrics lookups run only on track changes (0.6 s debounce), use ephemeral sessions with a 15 s timeout and a 2 MB cap, and never retry a miss for 10 minutes. Parsed lyrics are kept in memory only and are not written to disk
 - Single instance: launching a second copy exits immediately, so two processes never fight over the system-modal bar and the Control Strip icon
 - No media history is kept; only the current 256 px artwork thumbnail is retained
 - Apple events run only when: the panel is open and cover art is missing, a video changes while the panel is open, the artwork is clicked, the panel opens, or the target browser is frontmost and playing (speed/state sync every 2 s). Sites that always report `PlaybackRate = 0` are checked every 3 s while playing; while paused the interval backs off 5 → 10 → 20 → 30 s
@@ -151,6 +162,7 @@ If no identity is found, the script falls back to an ad-hoc signature. macOS the
 - **Page control needs a per-browser permission**: when you switch browsers, enable JavaScript from Apple Events and confirm Automation for that browser as well
 - **Episode switching relies on buttons in the page**: built-in selectors and a generic text/aria-label search cover common players, but an icon-only player with no accessible label may need another selector in `switchEpisode:`
 - **Ad-hoc builds**: when rebuilding without a stable signing identity, Automation permission may need to be granted again. Use a self-signed certificate as described above to avoid this
+- **Lyrics coverage**: lyrics rely on the public LRCLIB, NetEase and QQ Music APIs; very new, live, instrumental or niche tracks may not be found. Community-submitted lyrics can also contain typos. Videos whose media title does not resemble the song (or matches a different recording) can show wrong or missing lyrics. When a track is not found, try reordering or enabling more sources in **Lyrics Sources**. Timing offsets can be corrected per song with **Lyrics Delay (This Song)**, or once for every song with **Global Offset (All Songs)**, and traditional text can be kept with **Convert Lyrics to Simplified Chinese** unchecked
 
 ## Project layout
 
