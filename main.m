@@ -1811,8 +1811,6 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, strong) ScrubSlider *lyricsBarSlider;
 @property (nonatomic, assign) BOOL barScrubbing;
 @property (nonatomic, strong) NSTimer *barScrubEndTimer;
-@property (nonatomic, strong) NSTimer *barSeekTimer;
-@property (nonatomic, assign) NSTimeInterval lastBarScrubSeekAt;
 @property (nonatomic, strong) NSMenuItem *lyricsBarMenuItem;
 @property (nonatomic, strong) NSMenuItem *lyricsSimplifyItem;
 @property (nonatomic, strong) NSMenuItem *lyricsSourcesItem;
@@ -2975,9 +2973,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         NSButton *button = [NSButton buttonWithTitle:@"1.0x" target:self action:@selector(cycleSpeed:)];
         button.bordered = NO;
         button.accessibilityLabel = @"Playback Speed";
-        // 平时显示倍速，拖动进度时这个位置显示“当前 / 总时长”，所以留足宽度
+        // 只放倍速文字：宽度收到刚好够 "0.75x"，右侧不会空出一大截；
+        // 拖动时的时间改到歌词位区域显示
         button.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
-        SizeButton(button, 108);
+        SizeButton(button, 52);
         button.enabled = self.browserControlsEnabled;
         NSCustomTouchBarItem *item = [[NSCustomTouchBarItem alloc] initWithIdentifier:identifier];
         item.view = button;
@@ -2987,13 +2986,14 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
 
     if ([identifier isEqualToString:kLyricsItem]) {
-        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 230, 30)];
+        // 歌词位加宽：进度条更长，右侧紧接只占文字宽度的倍速按钮
+        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 286, 30)];
         container.translatesAutoresizingMaskIntoConstraints = NO;
-        [container.widthAnchor constraintEqualToConstant:230].active = YES;
+        [container.widthAnchor constraintEqualToConstant:286].active = YES;
         [container.heightAnchor constraintEqualToConstant:30].active = YES;
 
         // 标准 NSSlider 负责接收触控栏上的触摸；歌词画在它上面但不参与命中测试
-        ScrubSlider *slider = [[ScrubSlider alloc] initWithFrame:NSMakeRect(0, 0, 230, 30)];
+        ScrubSlider *slider = [[ScrubSlider alloc] initWithFrame:NSMakeRect(0, 0, 286, 30)];
         slider.minValue = 0;
         slider.maxValue = 1;
         slider.doubleValue = 0;
@@ -3006,7 +3006,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         slider.action = @selector(barSliderChanged:);
         [container addSubview:slider];
 
-        LyricsLineView *view = [[LyricsLineView alloc] initWithFrame:NSMakeRect(0, 0, 230, 30)];
+        LyricsLineView *view = [[LyricsLineView alloc] initWithFrame:NSMakeRect(0, 0, 286, 30)];
         view.showsContextLines = NO;
         view.showsProgress = YES;
         view.accessibilityLabel = @"Lyrics and playback progress";
@@ -4541,45 +4541,27 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 // NSSliderCell tracking 回调：开始/更新/结束都可靠，不再依赖 action 流
 - (void)barScrubBegan {
     [self.barScrubEndTimer invalidate];
-    [self.barSeekTimer invalidate];
     self.barScrubEndTimer = nil;
-    self.barSeekTimer = nil;
     if (self.barScrubbing) return;
     self.barScrubbing = YES;
-    self.lastBarScrubSeekAt = 0;
-    // 直接隐藏歌词视图，改用系统滑块；时间显示在最右侧倍速按钮的位置
-    self.lyricsBarView.hidden = YES;
-    self.lyricsBarSlider.alphaValue = 1.0;
-    [self updateBarScrubTime:self.lyricsBarSlider.doubleValue];
+    // 歌词视图保留：拖动时由它画加粗的进度线和居中的「当前 / 总时长」
     [self.lyricsBarView beginScrubbingAtRatio:self.lyricsBarSlider.doubleValue];
     Log(@"bar scrub begin");
-}
-
-- (void)updateBarScrubTime:(double)ratio {
-    ratio = MAX(0, MIN(1, ratio));
-    if (!self.speedButton) return;
-    // 时间比倍速长，拖动时临时用小一号等宽字体
-    self.speedButton.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold];
-    self.speedButton.title = [NSString stringWithFormat:@"%@ / %@",
-                              TimeText(ratio * self.duration), TimeText(self.duration)];
-    self.speedButton.accessibilityLabel = @"Scrub time";
 }
 
 - (void)barScrubToRatio:(double)ratio {
     ratio = MAX(0, MIN(1, ratio));
     [self.lyricsBarView updateScrubbingToRatio:ratio];
-    [self updateBarScrubTime:ratio];
-    // 拖动过程中只更新时间/滑块，不连续 seek，避免播放器反复暂停再恢复；
-    // 真正的 seek 在松手时做一次
+    // 拖动过程中只更新时间/进度线，不连续 seek，避免播放器反复暂停再恢复；
+    // 真正的 seek 在结束拖动时做一次
 }
 
-// 触控栏会把一次拖动拆成很多短触点；给 0.8 秒宽限，
-// 期间任何新触点都取消结束，歌词和時間就不会闪回。
-// seek 单独用 0.15 秒防抖：松手后尽快跳转，又不会在连续触点中间反复 seek
+// 只有真正抬手（stopTracking）才会走到这里。留 0.15 秒合并触控栏可能拆出的
+// 相邻触点：新手势一开始就会取消它；按住不动不会触发，松手后也不会明显等待
 - (void)barScrubEnded {
     [self.barScrubEndTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.barScrubEndTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+    self.barScrubEndTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
                                                              repeats:NO
                                                                block:^(NSTimer *timer) {
         (void)timer;
@@ -4587,38 +4569,27 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         if (!strongSelf) return;
         [strongSelf finishBarScrub];
     }];
-    [self.barSeekTimer invalidate];
-    self.barSeekTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
-                                                         repeats:NO
-                                                           block:^(NSTimer *timer) {
-        (void)timer;
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.barScrubbing) return;
-        strongSelf.barSeekTimer = nil;
-        [strongSelf seekTo:strongSelf.lyricsBarSlider.doubleValue * strongSelf.duration];
-    }];
 }
 
 - (void)finishBarScrub {
     self.barScrubEndTimer = nil;
     if (!self.barScrubbing) return;
     self.barScrubbing = NO;
+    // 拖动期间页面倍速可能变过，但拖动中不覆盖按钮文字；这里补回最新的倍速
     if (self.speedButton) {
-        self.speedButton.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold];
         self.speedButton.title = [NSString stringWithFormat:@"%gx", self.rate > 0 ? self.rate : 1.0];
-        self.speedButton.accessibilityLabel = @"Playback Speed";
     }
-    self.lyricsBarSlider.alphaValue = 0.01;
-    self.lyricsBarView.hidden = NO;
     [self.lyricsBarView endScrubbing];
+    // 真正松手后才 seek，避免按住不动时视频提前跳走
+    [self seekTo:self.lyricsBarSlider.doubleValue * self.duration];
     Log(@"bar scrub end");
 }
 
-// action 兜底：如果某个系统版本不走 cell tracking，仍能从 action 流推断拖动
+// action 兜底：只更新拖动比例；结束仍由 cell tracking 的 stopTracking 负责，
+// 否则 NSSlider 连续发 action 会在按住不动时误判为松手
 - (void)barSliderChanged:(NSSlider *)slider {
     if (!self.barScrubbing) [self barScrubBegan];
     [self barScrubToRatio:slider.doubleValue];
-    [self barScrubEnded];
 }
 
 - (void)startLyricsFetchForGeneration:(NSUInteger)generation {
