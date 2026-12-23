@@ -29,7 +29,7 @@
 - 右键点图标：菜单（Show Control Bar on Touch Bar / Only When Browser Is Frontmost / Auto-Sync Speed from Page / Lyrics ▸ / Playback Speed / Page Control Setup… / Open Log / About / Quit）。Lyrics 子菜单里是 Show Lyrics on Touch Bar / Convert Lyrics to Simplified Chinese / Lyrics Sources / Lyrics Delay (This Song) / Global Offset (All Songs) / Search Lyrics…。Show Control Bar on Touch Bar 是总开关：勾选=启用控制条和常驻图标，取消=两者都移除；状态会记住，下次启动保持
 - Show Lyrics on Touch Bar 控制控制条上的歌词行是否显示，状态同样会记住
 - Convert Lyrics to Simplified Chinese 默认勾选：LRCLIB、网易云、QQ 音乐和酷狗音乐返回的歌词都会先转成简体再显示；取消勾选则保留原始繁体
-- Lyrics Sources 管理歌词源：菜单标题直接显示当前的查找顺序；每个源一个子菜单，Enabled 勾选启用/停用，Move Up / Move Down 调整先后。改动保存到设置，并立刻按新顺序重新查找当前歌曲
+- Lyrics Sources 直接内嵌在菜单里：每行一个源，复选框启用/停用，右侧 ↑/↓ 调整先后（列表从上到下就是查找顺序）。点击这些内嵌控件不会关闭菜单，可以连续调整多个源；改动保存到设置，并立刻按新顺序重新查找当前歌曲
 - Lyrics Delay (This Song) 和 Global Offset (All Songs) 直接嵌在右键菜单里：文本框手动输入精确秒数后回车，或点旁边的步进按钮每次 ±0.05 秒，范围 ±30 秒；改完立刻生效，菜单不用关就能对着歌词边看边调。前者只影响当前这首歌，按歌手和标题逐曲记忆，换曲自动套用对应歌曲的偏移
 - Global Offset (All Songs) 对所有歌曲同时生效，适合「每首歌都偏慢/偏快同样的量」的情况；逐曲偏移叠加在全局偏移之上，修改全局值时已保存的逐曲值会同步回填，每首歌当前听到的效果保持不变。适用于某个播放器每次都把播放位置报慢约 1 秒的情况——例如每首歌只上报一次起点、之后 ElapsedTime 恒为 0 的播放器（YesPlayMusic 及部分 Electron/Flutter 播放器），调一次全局偏移就不用逐曲去调
 - Playback Speed 子菜单可直接选 0.5x–2.5x，不用反复点倍速按钮循环

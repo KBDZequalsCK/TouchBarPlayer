@@ -1812,6 +1812,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, strong) NSMenuItem *lyricsBarMenuItem;
 @property (nonatomic, strong) NSMenuItem *lyricsSimplifyItem;
 @property (nonatomic, strong) NSMenuItem *lyricsSourcesItem;
+// 歌词源管理内嵌在菜单里：视图里是复选框和上下箭头，点它们不会关闭菜单
+@property (nonatomic, strong) NSView *lyricsSourcesRowView;
 @property (nonatomic, strong) NSMenuItem *lyricsSearchItem;
 @property (nonatomic, strong) NSMenu *lyricsMenu;
 @property (nonatomic, copy) NSString *lastStatusSymbol;
@@ -2279,9 +2281,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.lyricsSimplifyItem.toolTip = @"Checked: traditional Chinese lyrics are converted to simplified before display. Applies to both LRCLIB and NetEase results.";
     self.lyricsSimplifyItem.state = [self lyricsSimplifyEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
 
-    self.lyricsSourcesItem = [self.lyricsMenu addItemWithTitle:@"Lyrics Sources" action:nil keyEquivalent:@""];
-    self.lyricsSourcesItem.toolTip = @"Lyrics are looked up from top to bottom. Open a source's submenu to enable it or change its position; changes re-look up the current song immediately.";
-    [self rebuildLyricsSourcesMenu];
+    self.lyricsSourcesItem = [[NSMenuItem alloc] initWithTitle:@"Lyrics Sources" action:nil keyEquivalent:@""];
+    self.lyricsSourcesItem.toolTip = @"Lyrics are looked up from top to bottom. Toggle a source with its checkbox and use the arrows to change its position; changes re-look up the current song immediately.";
+    self.lyricsSourcesItem.view = [self lyricsSourcesSettingsView];
+    [self.lyricsMenu addItem:self.lyricsSourcesItem];
 
     // 歌词延迟直接内嵌在右键菜单里：文本框输入精确秒数，步进按钮每次 ±0.05 秒
     NSTextField *delayField = nil, *delayLabel = nil;
@@ -2402,8 +2405,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 - (void)menuWillOpen:(NSMenu *)menu {
     if (menu == self.statusMenu) {
-        // 源子菜单只在真正要显示时重建一次；步进按钮 autorepeat 时不再反复分配菜单
-        [self rebuildLyricsSourcesMenu];
+        // 源列表只在真正要显示时刷新一次；内嵌控件在菜单打开期间自己就地更新
+        [self refreshLyricsSourcesSettingsView];
         [self refreshMenuStates];
     }
 }
@@ -3786,56 +3789,77 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     Log(@"lyrics simplified conversion %@", enabled ? @"enabled" : @"disabled");
 }
 
-// Sources 子菜单按当前顺序重建：每个源一个子菜单，勾选启用或上下移动
-- (void)rebuildLyricsSourcesMenu {
+// 歌词源设置内嵌在菜单里：复选框启停，上下箭头调序。
+// 点击这些内嵌控件不会关闭菜单，可以连续调整多个源
+- (NSView *)lyricsSourcesSettingsView {
+    NSUInteger rows = MAX(LyricsAllSources().count, (NSUInteger)1);
+    CGFloat height = 30 + (CGFloat)rows * 24;
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 302, height)];
+    self.lyricsSourcesRowView = row;
+    [self refreshLyricsSourcesSettingsView];
+    return row;
+}
+
+- (void)refreshLyricsSourcesSettingsView {
+    NSView *row = self.lyricsSourcesRowView;
+    if (!row) return;
+    for (NSView *subview in row.subviews.copy) [subview removeFromSuperview];
+
+    // 列表从上到下就是查找顺序
+    CGFloat captionY = NSHeight(row.bounds) - 20;
+    NSTextField *caption = [NSTextField labelWithString:@"Lyrics Sources — top is tried first"];
+    caption.font = [NSFont menuFontOfSize:11];
+    caption.textColor = [NSColor secondaryLabelColor];
+    caption.frame = NSMakeRect(22, captionY, 260, 14);
+    [row addSubview:caption];
+
     NSArray<NSString *> *order = LyricsSourceOrder();
     NSArray<NSString *> *active = LyricsLookupSources();
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (NSString *identifier in active) [names addObject:LyricsSourceName(identifier)];
-    self.lyricsSourcesItem.title = names.count
-        ? [NSString stringWithFormat:@"Lyrics Sources (%@)", [names componentsJoinedByString:@" → "]]
-        : @"Lyrics Sources (none enabled)";
-
-    NSMenu *submenu = [[NSMenu alloc] initWithTitle:@"Lyrics Sources"];
+    CGFloat rowTop = captionY - 2;
     for (NSUInteger i = 0; i < order.count; i++) {
         NSString *identifier = order[i];
         BOOL enabled = [active containsObject:identifier];
-        NSMenuItem *item = [submenu addItemWithTitle:LyricsSourceName(identifier)
-                                             action:nil keyEquivalent:@""];
-        item.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-        NSMenu *sourceMenu = [[NSMenu alloc] initWithTitle:LyricsSourceName(identifier)];
-        NSMenuItem *enabledItem = [sourceMenu addItemWithTitle:@"Enabled"
-                                                        action:@selector(toggleLyricsSource:)
-                                                 keyEquivalent:@""];
-        enabledItem.target = self;
-        enabledItem.representedObject = identifier;
-        enabledItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
-        [sourceMenu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *up = [sourceMenu addItemWithTitle:@"Move Up"
-                                               action:@selector(moveLyricsSourceUp:)
-                                        keyEquivalent:@""];
-        up.target = self;
-        up.representedObject = identifier;
+        CGFloat y = rowTop - (CGFloat)(i + 1) * 24;
+
+        NSButton *check = [NSButton buttonWithTitle:LyricsSourceName(identifier)
+                                             target:self
+                                             action:@selector(toggleLyricsSourceControl:)];
+        [check setButtonType:NSButtonTypeSwitch];
+        check.font = [NSFont menuFontOfSize:0];
+        check.identifier = identifier;
+        check.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+        check.frame = NSMakeRect(18, y + 2, 200, 20);
+        check.toolTip = enabled ? @"Enabled" : @"Disabled";
+        [row addSubview:check];
+
+        NSButton *up = [NSButton buttonWithImage:SymbolSized(@"chevron.up", 11)
+                                          target:self
+                                          action:@selector(moveLyricsSourceControlUp:)];
+        up.bordered = NO;
+        up.identifier = identifier;
         up.enabled = i > 0;
-        NSMenuItem *down = [sourceMenu addItemWithTitle:@"Move Down"
-                                                 action:@selector(moveLyricsSourceDown:)
-                                          keyEquivalent:@""];
-        down.target = self;
-        down.representedObject = identifier;
+        up.accessibilityLabel = [NSString stringWithFormat:@"Move %@ up", LyricsSourceName(identifier)];
+        up.toolTip = @"Try earlier";
+        up.frame = NSMakeRect(240, y + 2, 24, 20);
+        [row addSubview:up];
+
+        NSButton *down = [NSButton buttonWithImage:SymbolSized(@"chevron.down", 11)
+                                            target:self
+                                            action:@selector(moveLyricsSourceControlDown:)];
+        down.bordered = NO;
+        down.identifier = identifier;
         down.enabled = i + 1 < order.count;
-        item.submenu = sourceMenu;
+        down.accessibilityLabel = [NSString stringWithFormat:@"Move %@ down", LyricsSourceName(identifier)];
+        down.toolTip = @"Try later";
+        down.frame = NSMakeRect(268, y + 2, 24, 20);
+        [row addSubview:down];
     }
-    self.lyricsSourcesItem.submenu = submenu;
 }
 
-- (BOOL)lyricsSourceForSender:(id)sender {
-    NSString *identifier = [sender representedObject];
-    return [identifier isKindOfClass:[NSString class]] && [LyricsAllSources() containsObject:identifier];
-}
-
-- (void)toggleLyricsSource:(NSMenuItem *)sender {
-    if (![self lyricsSourceForSender:sender]) return;
-    NSString *identifier = sender.representedObject;
+// 内嵌复选框：启用/停用某个源，菜单保持打开
+- (void)toggleLyricsSourceControl:(NSButton *)sender {
+    NSString *identifier = sender.identifier;
+    if (!identifier.length || ![LyricsAllSources() containsObject:identifier]) return;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSMutableArray<NSString *> *disabled = [NSMutableArray array];
     for (id item in [defaults arrayForKey:@"LyricsSourceDisabled"]) {
@@ -3854,12 +3878,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self lyricsSettingsChanged];
 }
 
-- (void)moveLyricsSourceUp:(NSMenuItem *)sender {
-    [self moveLyricsSource:sender.representedObject by:-1];
+- (void)moveLyricsSourceControlUp:(NSButton *)sender {
+    [self moveLyricsSource:sender.identifier by:-1];
 }
 
-- (void)moveLyricsSourceDown:(NSMenuItem *)sender {
-    [self moveLyricsSource:sender.representedObject by:1];
+- (void)moveLyricsSourceControlDown:(NSButton *)sender {
+    [self moveLyricsSource:sender.identifier by:1];
 }
 
 - (void)moveLyricsSource:(NSString *)identifier by:(NSInteger)delta {
@@ -3877,8 +3901,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 // 源顺序或启停变了：清掉当前曲目的失败标记与缓存，稍后按新顺序重新查找
 - (void)lyricsSettingsChanged {
-    // 菜单还开着：重建源子菜单，让勾选和顺序立刻反映出来
-    [self rebuildLyricsSourcesMenu];
+    // 菜单可能还开着：就地刷新内嵌控件，让勾选和顺序立刻反映出来
+    [self refreshLyricsSourcesSettingsView];
     [self refreshMenuStates];
     if (!self.lyricsTrackKey.length) return;
     [self.lyricsFailures removeObjectForKey:self.lyricsTrackKey];
