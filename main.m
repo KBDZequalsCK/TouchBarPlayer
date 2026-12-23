@@ -1741,6 +1741,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) double seekTarget;
 @property (nonatomic, assign) NSTimeInterval lastSeekAt;
 @property (nonatomic, assign) NSTimeInterval lastPlayToggleAt;
+// 触控栏播放键双击：跳到正在播放的页面；双击期间的状态用显式 Play/Pause 还原
+@property (nonatomic, assign) NSUInteger playTapCount;
+@property (nonatomic, assign) NSTimeInterval lastPlayTapAt;
+@property (nonatomic, assign) BOOL playTapInitialPlaying;
 @property (nonatomic, assign) NSTimeInterval lastPageSyncAt;
 // 页面倍速反读的当前间隔：连续没变化时逐次退避，用户操作后回到 2 秒
 @property (nonatomic, assign) NSTimeInterval pageSyncInterval;
@@ -5321,6 +5325,21 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 - (void)togglePlayPause:(id)sender {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 触控栏播放键双击：跳到系统「正在播放」对应的页面/应用。
+    // 单击照常播放/暂停；双击期间的状态在最后用显式 Play/Pause 还原
+    BOOL doubleTap = NO;
+    if (sender == self.playButton) {
+        if (now - self.lastPlayTapAt > 0.4) {
+            self.playTapCount = 0;
+            self.playTapInitialPlaying = self.playing;
+        }
+        self.playTapCount += 1;
+        self.lastPlayTapAt = now;
+        if (self.playTapCount >= 2) {
+            self.playTapCount = 0;
+            doubleTap = YES;
+        }
+    }
     // 以当前插值位置为准重新锚定，避免暂停瞬间歌词进度跳到旧轮询点
     self.position = [self interpolatedPosition];
     self.positionAnchorAt = now;
@@ -5337,6 +5356,24 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self refreshFastTimer];
     if (self.popover.isShown) {
         [self updatePopover];
+    }
+    if (doubleTap) {
+        // 双击产生的两次 toggle 可能被系统合并，显式恢复到双击前的状态再跳转
+        BOOL initial = self.playTapInitialPlaying;
+        int restore = initial ? 0 : 1;
+        SendMediaCommand(restore, nil);
+        self.playing = initial;
+        self.pagePlaying = initial;
+        self.lastPlaying = initial;
+        [self updatePlayButtonState];
+        [self updateLyricsDisplay];
+        [self refreshFastTimer];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            SendMediaCommand(restore, nil);
+        });
+        Log(@"double play tap; restore %@ and jump", initial ? @"playing" : @"paused");
+        [self jumpToNowPlaying:sender];
     }
 }
 
