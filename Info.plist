@@ -29,7 +29,7 @@
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Controls video playback speed and episode switching in Safari, Chrome, Edge and other supported browsers.</string>
+	<string>Reads the playback position from Music and Spotify to keep lyrics in sync, and controls video playback speed and episode switching in supported browsers.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>

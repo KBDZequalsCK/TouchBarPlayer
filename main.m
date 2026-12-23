@@ -375,11 +375,14 @@ static NSString *ArtworkJS(void) {
         PickerScannerJS()];
 }
 
-// 读取当前视频的真实倍速和播放状态，返回 "倍速|playing/paused|站点|页面标题"
+// 读取当前视频的真实倍速、播放状态和播放位置快照，返回
+// "倍速|playing/paused|站点|currentTime|Date.now()|页面标题"。
+// currentTime 和浏览器时间戳成对返回，主线程可以按真实流逝时间把位置补到“现在”
 static NSString *PageStateJS(void) {
     return [NSString stringWithFormat:
         @"(function(){%@%@var v=pick();if(!v)return 'none';"
-         "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'+pageTitle();})()",
+         "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'"
+         "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(Date.now())+'|'+pageTitle();})()",
         PickerScannerJS(), PageTitleJS()];
 }
 
@@ -1604,9 +1607,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 
     NSTimeInterval now = CACurrentMediaTime();
     double expected = self.anchorLyricTime + (now - self.anchorWallTime) * self.anchorRate;
+    // 0.3 秒：页面倍速/位置一有偏差就重装动画，宁可轻微跳一下也不让整句持续对不上
     BOOL needsReanchor = lineChanged || resumed || !self.progressScheduled ||
                          fabs(rate - self.anchorRate) > 0.001 ||
-                         fabs(position - expected) > 0.5;
+                         fabs(position - expected) > 0.3;
     if (!needsReanchor) return;
     [self installSweepAtElapsed:elapsed rate:rate];
 }
@@ -1830,6 +1834,16 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 // 位置插值锚点：两次轮询之间按倍速推进歌词进度
 @property (nonatomic, assign) NSTimeInterval positionAnchorAt;
 @property (nonatomic, assign) double mediaPlaybackRate;
+// 播放器真实位置与系统 elapsed 的差值：MediaRemote 上报常晚几百毫秒，
+// 用它把歌词对齐到真实播放位置（浏览器读页面 currentTime，Music/Spotify 读播放器位置；
+// 只影响歌词，不影响进度条）
+@property (nonatomic, assign) double externalClockOffset;
+@property (nonatomic, assign) NSTimeInterval lastExternalClockCalibrationAt;
+// 音乐 App 的位置校准：只在歌词界面可见且播放中时低频查询
+@property (nonatomic, strong) NSMutableSet<NSString *> *musicClockUnavailableApps;
+@property (nonatomic, assign) NSTimeInterval lastMusicClockAt;
+@property (nonatomic, assign) BOOL musicClockInFlight;
+@property (nonatomic, strong) dispatch_queue_t musicClockQueue;
 @end
 
 typedef NS_ENUM(NSInteger, PageControlProblem) {
@@ -2186,6 +2200,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.jsUnsupportedBrowsers = [NSMutableSet set];
     self.warnedPermissionKeys = [NSMutableSet set];
     self.runningBundleIDs = [NSMutableSet set];
+    self.musicClockUnavailableApps = [NSMutableSet set];
     self.lyricsCache = [[NSCache alloc] init];
     self.lyricsCache.countLimit = 8;
     self.lyricsFailures = [NSMutableDictionary dictionary];
@@ -2201,6 +2216,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.browserJSQueue = dispatch_queue_create("local.touchbarplayer.browserscript", DISPATCH_QUEUE_SERIAL);
     self.focusTabQueue = dispatch_queue_create("local.touchbarplayer.focustab", DISPATCH_QUEUE_SERIAL);
     self.artworkQueue = dispatch_queue_create("local.touchbarplayer.artwork", DISPATCH_QUEUE_SERIAL);
+    self.musicClockQueue = dispatch_queue_create("local.touchbarplayer.musicclock", DISPATCH_QUEUE_SERIAL);
     self.activeBrowserBundleID = [self frontmostBrowserBundleID];
     self.pausedProbeInterval = 5.0;
     self.pageSyncInterval = 2.0;
@@ -3241,6 +3257,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 self.nowPlayingSourceAppBundleID, appBundle);
             self.titleText = nil;
             self.artistText = nil;
+            self.externalClockOffset = 0;
+            self.lastExternalClockCalibrationAt = 0;
             [self clearLyricsStateRePresenting:YES];
             [self updateStatusItemAppearance];
             if (self.popover.isShown) {
@@ -3568,6 +3586,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             self.pagePlaying = NO;
             self.duration = 0;
             self.position = 0;
+            self.externalClockOffset = 0;
+            self.lastExternalClockCalibrationAt = 0;
             [self clearLyricsStateRePresenting:NO];
             // 没有媒体时播放按钮应回到 play 图标，避免保留上一个视频的暂停状态
             self.playing = NO;
@@ -3605,15 +3625,21 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
 
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 时间轴推算用的倍速：浏览器源以页面实际倍速为准（系统可能滞后，部分站点恒报 0），
+    // 暂停时不要用页面残留的倍速外推
+    double clockRate = rate;
+    if ([self browserMediaSource] && self.rate > 0 && (self.playing || self.pagePlaying)) {
+        clockRate = self.rate;
+    }
     BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
     double position;
     if (justSought) {
         // 刚 seek 过：系统可能还回传旧 elapsed，先用本地目标位置平滑推进
-        position = self.seekTarget + (rate > 0 ? (now - self.lastSeekAt) * rate : 0);
+        position = self.seekTarget + (clockRate > 0 ? (now - self.lastSeekAt) * clockRate : 0);
     } else {
         position = elapsed;
-        if (rate > 0 && timestamp) {
-            position += -[timestamp timeIntervalSinceNow] * rate;
+        if (clockRate > 0 && timestamp) {
+            position += -[timestamp timeIntervalSinceNow] * clockRate;
         }
     }
     if (duration > 0 && position > duration) position = duration;
@@ -3637,6 +3663,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 浏览器刚暂停时系统速率会从 >0 掉到 0；
     // 这时不能用上一次的 pagePlaying（往往是陈旧的 true），否则按钮要等页面同步才更新
     BOOL rateDropped = self.mediaPlaybackRate > 0.001 && rate <= 0.001;
+    // 系统倍速发生变化：页面里可能刚改过倍速，立刻反读一次，别等退避到 10 秒
+    BOOL systemRateChanged = self.mediaPlaybackRate > 0.001 && rate > 0.001 &&
+                             fabs(rate - self.mediaPlaybackRate) > 0.01;
     self.mediaPlaybackRate = rate;
     [self refreshControlAvailability];
     BOOL wasPlaying = self.playing;
@@ -3682,7 +3711,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         } else {
             interval = self.pageSyncInterval;
         }
-        if (now - self.lastPageSyncAt > interval) {
+        if (systemRateChanged || now - self.lastPageSyncAt > interval) {
             self.lastPageSyncAt = now;
             [self syncPageStateFromCurrentTab:(rate == 0)];
         }
@@ -3711,6 +3740,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.pausedProbeInterval = 5.0;
         self.pageSyncInterval = 2.0;
         self.popoverArtwork.image = nil;
+        // 新视频的页面时钟还没重新校准，先清掉旧偏差
+        self.externalClockOffset = 0;
+        self.lastExternalClockCalibrationAt = 0;
     }
     if (title.length) {
         BOOL titleChanged = ![title isEqualToString:self.titleText];
@@ -3755,6 +3787,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [self fetchArtworkIfNeeded];
         [self updatePopover];
     }
+    // Music/Spotify 等播放器的系统上报也可能晚半秒以上，用播放器自己的位置校准歌词
+    [self maybeCalibrateMusicClock];
 }
 
 #pragma mark - Lyrics
@@ -4409,6 +4443,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
 
     double position = [self interpolatedPosition];
+    // 页面校准出的系统偏差只叠加到歌词：系统 elapsed 晚几百毫秒时歌词提前对齐；
+    // 超过 30 秒没校准就回到系统时间轴
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self.lastExternalClockCalibrationAt > 0 && now - self.lastExternalClockCalibrationAt < 30.0) {
+        position += self.externalClockOffset;
+    }
     double delay = [self currentLyricsOffset];
     double lyricPosition = MAX(position - delay, 0);
     double rate = [self effectivePlaybackRate];
@@ -5533,7 +5573,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 // 后台轮询用的 AppleScript 源码只有几种，缓存编译结果，
-// 避免每 2 秒重新解析几 KB 脚本。只在 browserJSQueue 上执行，串行安全。
+// 避免每 2 秒重新解析几 KB 脚本。浏览器脚本只在 browserJSQueue 上执行；
+// Music/Spotify 的位置查询是独立源码、只在 musicClockQueue 上执行，各自串行安全。
 - (NSAppleScript *)compiledScriptForSource:(NSString *)source {
     static NSCache<NSString *, NSAppleScript *> *cache;
     static dispatch_once_t onceToken;
@@ -5875,11 +5916,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 - (BOOL)applyPageStateResult:(NSString *)result usePagePlaying:(BOOL)usePagePlaying {
     NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
-    if (parts.count < 3) return NO;
+    if (parts.count < 6) return NO;
 
     // 系统元数据缺标题时用页面标题兜底；只信正在播放的视频
-    if (parts.count >= 4 && [parts[1] isEqualToString:@"playing"]) {
-        [self adoptPageTitleFromResult:result fieldIndex:3];
+    if ([parts[1] isEqualToString:@"playing"]) {
+        [self adoptPageTitleFromResult:result fieldIndex:5];
     }
 
     BOOL changed = NO;
@@ -5888,6 +5929,20 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         Log(@"rate sync: %@", result);
         [self updateRateFromResult:result];
         changed = YES;
+    }
+
+    // 页面带回了 currentTime 和浏览器时间戳：补到“现在”后估算系统时间轴的偏差。
+    // 只用于歌词校准，进度条仍按系统位置走，避免两个时钟互相拉扯
+    double pageTime = [parts[3] doubleValue];
+    double pageEpochMs = [parts[4] doubleValue];
+    if (isfinite(pageTime) && pageEpochMs > 0) {
+        double since = ([[NSDate date] timeIntervalSince1970] * 1000.0 - pageEpochMs) / 1000.0;
+        if (since >= -1.0 && since < 30.0) {
+            BOOL pagePlayingNow = [parts[1] isEqualToString:@"playing"];
+            double pageRate = [parts[0] doubleValue];
+            double advance = pagePlayingNow ? (pageRate > 0 ? pageRate : 1.0) : 0;
+            [self updateExternalClockOffsetForPosition:pageTime + MAX(since, 0.0) * advance];
+        }
     }
 
     if (!usePagePlaying) return changed;
@@ -5907,6 +5962,92 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     Log(@"page playing=%@", playing ? @"yes" : @"no");
     return YES;
+}
+
+// 用播放器真实位置估算系统时间轴的固定偏差（MediaRemote elapsed 常晚几百毫秒）。
+// 偏差只叠加到歌词位置，进度条和时间标签仍跟系统走，seek 时两个时钟不会打架
+- (void)updateExternalClockOffsetForPosition:(double)playerPosition {
+    if (!self.hasMedia || !self.positionAnchorAt) return;
+    if (!isfinite(playerPosition) || playerPosition < 0) return;
+    double current = [self interpolatedPosition];
+    double offset = playerPosition - current;
+    // 偏差过大说明对比的不是同一个媒体，宁可不校准
+    if (!isfinite(offset) || fabs(offset) > 2.0) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (self.lastExternalClockCalibrationAt > 0 && now - self.lastExternalClockCalibrationAt < 30.0) {
+        // 多次采样做低通，避免取整/往返误差让歌词来回跳
+        self.externalClockOffset = self.externalClockOffset * 0.7 + offset * 0.3;
+    } else {
+        self.externalClockOffset = offset;
+    }
+    self.lastExternalClockCalibrationAt = now;
+    if (fabs(self.externalClockOffset) >= 0.05) {
+        Log(@"lyrics: player clock offset %+.2fs", self.externalClockOffset);
+        [self updateLyricsDisplay];
+    }
+}
+
+// Music / Spotify 这类能读到 player position 的播放器：MediaRemote 的 elapsed
+// 可能晚近 1 秒，直接读播放器位置来校准歌词。只在歌词界面可见且播放中时低频执行
+- (void)maybeCalibrateMusicClock {
+    if (!self.playing || !self.hasMedia || self.musicClockInFlight) return;
+    BOOL lyricsVisible = (self.presented && self.barVisible && [self lyricsBarEnabled]) || self.popover.isShown;
+    if (!lyricsVisible || self.lyricsLines.count == 0) return;
+    NSString *bundleID = self.nowPlayingSourceAppBundleID;
+    NSString *appName = [self musicAppNameForBundleID:bundleID];
+    if (!appName.length) return;
+    if ([self.musicClockUnavailableApps containsObject:bundleID]) return;
+    if (![self appIsRunningWithBundleID:bundleID]) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastMusicClockAt < 2.0) return;
+    self.lastMusicClockAt = now;
+    self.musicClockInFlight = YES;
+    NSString *requestedKey = self.lyricsTrackKey;
+    NSString *requestedBundle = bundleID;
+
+    NSString *source = [NSString stringWithFormat:
+        @"tell application \"%@\" to return ((player position) as string) & \"|\" & (player state as string)", appName];
+    dispatch_async(self.musicClockQueue, ^{
+        NSAppleScript *script = [self compiledScriptForSource:source];
+        NSDictionary *error = nil;
+        NSAppleEventDescriptor *result = script ? [script executeAndReturnError:&error] : nil;
+        NSString *value = result.stringValue;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.musicClockInFlight = NO;
+            if (!result) {
+                [self handleMusicClockError:error bundleID:bundleID];
+                return;
+            }
+            // 查询期间换了曲目/来源：旧位置不能套到新歌上
+            if (!requestedKey.length || ![requestedKey isEqualToString:self.lyricsTrackKey ?: @""]) return;
+            if (![requestedBundle isEqualToString:self.nowPlayingSourceAppBundleID ?: @""]) return;
+            NSArray<NSString *> *parts = [value componentsSeparatedByString:@"|"];
+            if (parts.count < 2 || ![parts[1] isEqualToString:@"playing"]) return;
+            // 部分区域设置会把小数点写成逗号
+            NSString *raw = [parts[0] stringByReplacingOccurrencesOfString:@"," withString:@"."];
+            double position = raw.doubleValue;
+            if (!isfinite(position) || position < 0) return;
+            [self updateExternalClockOffsetForPosition:position];
+        });
+    });
+}
+
+- (NSString *)musicAppNameForBundleID:(NSString *)bundleID {
+    if ([bundleID isEqualToString:@"com.apple.Music"]) return @"Music";
+    if ([bundleID isEqualToString:@"com.spotify.client"]) return @"Spotify";
+    return nil;
+}
+
+- (void)handleMusicClockError:(NSDictionary *)error bundleID:(NSString *)bundleID {
+    NSInteger code = [error[NSAppleScriptErrorNumber] integerValue];
+    // 未授权/没有脚本通道：记下来，之后不再为这个播放器发 Apple event
+    if (code == -1743 || code == -1744 || code == -1728 || code == -1708) {
+        [self.musicClockUnavailableApps addObject:bundleID];
+        Log(@"music clock unavailable for %@ (%ld)", bundleID, (long)code);
+        return;
+    }
+    Log(@"music clock query failed for %@ (%ld): %@", bundleID, (long)code,
+        error[NSAppleScriptErrorMessage] ?: @"?");
 }
 
 // 从页面读取真实播放倍速，修正手动调整后组件显示不同步的问题
@@ -5939,6 +6080,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)updateRateFromResult:(NSString *)result {
     double value = [[result componentsSeparatedByString:@"|"].firstObject doubleValue];
     if (value <= 0) return;
+    if (fabs(value - self.rate) >= 0.001) {
+        // 换倍速前先用旧倍速把插值位置推进到此刻，再从新倍速继续；
+        // 否则锚点会按新倍速重算，歌词位置会瞬间跳一段
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        self.position = [self interpolatedPosition];
+        self.positionAnchorAt = now;
+    }
     NSString *text = [NSString stringWithFormat:@"%gx", value];
     self.rate = value;
     self.pageSyncInterval = 2.0;
@@ -5951,6 +6099,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     if (self.popover.isShown) {
         [self updatePopover];
+    } else {
+        // 面板关着时也要立刻按新倍速重装歌词动画、重排换行
+        [self updateLyricsDisplay];
     }
 }
 
