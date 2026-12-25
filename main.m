@@ -1736,8 +1736,21 @@ static double LyricsMatchScore(NSString *candidateTitle, NSString *candidateArti
         if (diff <= 3) score += 0.3;
         else if (diff <= 8) score += 0.15;
         else if (diff > 30) score -= 0.4;
+        // 9–30 秒差得不多但可能是另一个版本：降权，让时长更接近的候选胜出
+        else score -= 0.1;
     }
     return score;
+}
+
+// 并行查询后的候选比较：分数差距超过 0.1 时以分数为准；
+// 分数接近时带逐词时间的版本优先；再相同则按 Lyrics Sources 的顺序（靠前优先）
+static BOOL LyricsCandidateBetter(double score, BOOL wordTiming, NSUInteger index,
+                                  double bestScore, BOOL bestWordTiming, NSUInteger bestIndex) {
+    if (bestScore < 0) return YES;
+    if (score > bestScore + 0.1) return YES;
+    if (score < bestScore - 0.1) return NO;
+    if (wordTiming != bestWordTiming) return wordTiming;
+    return index < bestIndex;
 }
 
 // 手动搜索时视频标题通常和歌名完全不同，不能再用标题相似度否决；
@@ -2523,6 +2536,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, copy) NSString *titleText;
 // 网页多 P / 合集里当前播放的分集标题：系统标题是整个合集时，歌词要用它来匹配
 @property (nonatomic, copy) NSString *pagePartTitle;
+// 分集刚切换、还没拿到页面回传的新分集标题：此时旧歌词已撤下，等页面结果再决定
+@property (nonatomic, assign) BOOL pendingPartSwitch;
 @property (nonatomic, strong) dispatch_queue_t artworkQueue;
 @property (nonatomic, strong) NSTimer *timer;
 // 已经排进 runloop 的轮询间隔：间隔没变时不重建定时器
@@ -3115,7 +3130,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.lyricsSimplifyItem.state = [self lyricsSimplifyEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
 
     self.lyricsSourcesItem = [[NSMenuItem alloc] initWithTitle:@"Lyrics Sources" action:nil keyEquivalent:@""];
-    self.lyricsSourcesItem.toolTip = @"Lyrics are looked up from top to bottom. Toggle a source with its checkbox and use the arrows to change its position; changes re-look up the current song immediately.";
+    self.lyricsSourcesItem.toolTip = @"All enabled sources are queried in parallel; the closest match wins. The order here decides which source wins when matches are similar, and a word-timed version wins near ties. Changes re-look up the current song immediately.";
     self.lyricsSourcesItem.view = [self lyricsSourcesSettingsView];
     [self.lyricsMenu addItem:self.lyricsSourcesItem];
 
@@ -3954,10 +3969,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (!BrowserInfo(bundleID)) return;
     // browserOnly 模式下控制条会随浏览器失焦收起，回到浏览器时尽快重新挂上
     if ([self browserOnly]) [self poll];
-    if ([bundleID isEqualToString:self.activeBrowserBundleID]) return;
-    self.activeBrowserBundleID = bundleID;
+    // 回到浏览器就重置页面同步退避：多 P 分集标题、倍速都能尽快读到
     self.lastPageSyncAt = 0;
     self.pageSyncInterval = 2.0;
+    if ([bundleID isEqualToString:self.activeBrowserBundleID]) return;
+    self.activeBrowserBundleID = bundleID;
     Log(@"active browser: %@", BrowserInfo(bundleID)[@"name"]);
 }
 
@@ -4453,9 +4469,29 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         else if (delta < 0.35) position = estimated;
     }
     double previousPosition = self.position;
+    double previousDuration = self.duration;
+    // 多 P 合集自动切下一集：时长会变，旧歌词已经属于上一首
+    BOOL partSwitch = wasHasMedia && hasMedia && self.pagePartTitle.length > 0 &&
+                      previousDuration > 0 && duration > 0 &&
+                      fabs(duration - previousDuration) > 1.0;
     self.position = position;
     self.duration = duration;
     self.positionAnchorAt = now;
+    if (partSwitch) {
+        Log(@"page part switch (%.0fs -> %.0fs); clearing stale lyrics", previousDuration, duration);
+        self.pendingPartSwitch = YES;
+        self.lyricsGeneration += 1;
+        self.lyricsLines = nil;
+        self.lyricsLoading = NO;
+        [self updateLyricsDisplay];
+        [self refreshFastTimer];
+        // 立即读一次页面状态，尽快拿到新的分集标题
+        self.lastPageSyncAt = 0;
+        self.pageSyncInterval = 2.0;
+        if (self.presented && [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
+            [self syncPageStateFromCurrentTab:(rate == 0)];
+        }
+    }
     // 浏览器刚暂停时系统速率会从 >0 掉到 0；
     // 这时不能用上一次的 pagePlaying（往往是陈旧的 true），否则按钮要等页面同步才更新
     BOOL rateDropped = self.mediaPlaybackRate > 0.001 && rate <= 0.001;
@@ -4549,6 +4585,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             // 系统标题换了视频：上一页的分集标题立即作废，等页面脚本回传新的
             if (self.pagePartTitle) Log(@"page part title cleared (new media)");
             self.pagePartTitle = nil;
+            self.pendingPartSwitch = NO;
         } else if (artist.length) {
             self.artistText = artist;
         }
@@ -4642,9 +4679,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (!row) return;
     for (NSView *subview in row.subviews.copy) [subview removeFromSuperview];
 
-    // 列表从上到下就是查找顺序
+    // 并行查询，顺序只决定“匹配相近时谁优先”
     CGFloat captionY = NSHeight(row.bounds) - 20;
-    NSTextField *caption = [NSTextField labelWithString:@"Lyrics Sources — top is tried first"];
+    NSTextField *caption = [NSTextField labelWithString:@"Lyrics Sources — top wins close matches"];
     caption.font = [NSFont menuFontOfSize:11];
     caption.textColor = [NSColor secondaryLabelColor];
     caption.frame = NSMakeRect(22, captionY, 260, 14);
@@ -4808,6 +4845,18 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     return MAX(position, 0);
 }
 
+// 合集/歌单/连播标题本身不是一首歌：先不要拿它去查歌词，
+// 等多 P 页面回传当前分集标题后再查，省掉一整轮注定失败的请求
+static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
+    if (!title.length) return NO;
+    NSString *lower = title.lowercaseString;
+    for (NSString *token in @[@"合集", @"精选", @"精選", @"歌单", @"歌單", @"播放列表", @"连播", @"連播",
+                              @"后台播放", @"後台播放", @"选集", @"選集", @"playlist", @"compilation"]) {
+        if ([lower containsString:token]) return YES;
+    }
+    return NO;
+}
+
 // 匹配歌词用的标题：网页多 P / 合集用当前分集标题，其余情况就是系统标题
 - (NSString *)lyricsTitle {
     if (self.pagePartTitle.length) return self.pagePartTitle;
@@ -4818,9 +4867,20 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)applyPagePartTitle:(NSString *)title {
     NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!trimmed.length) trimmed = nil;
-    if (LyricsStringsEqual(self.pagePartTitle, trimmed)) return;
+    BOOL changed = !LyricsStringsEqual(self.pagePartTitle, trimmed);
     self.pagePartTitle = trimmed;
-    Log(@"page part title: %@", trimmed ?: @"(none)");
+    BOOL pending = self.pendingPartSwitch;
+    self.pendingPartSwitch = NO;
+    if (changed) Log(@"page part title: %@", trimmed ?: @"(none)");
+    if (!changed && !pending) return;
+    if (pending) {
+        // 分集切换后强制重新评估一次：即使页面回传的标题没变（例如误判），
+        // 也把上一首的歌词按缓存恢复，避免歌词一直空着
+        self.lyricsTrackKey = nil;
+        self.lyricsKeyTitle = nil;
+        self.lyricsKeyArtist = nil;
+        self.lyricsOffsetDirty = YES;
+    }
     [self lyricsTrackDidChangeIfNeeded];
 }
 
@@ -4830,8 +4890,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (BOOL)currentMediaLooksLikeMusic {
     if (!self.hasMedia) return NO;
     if (LyricsBundleLooksLikeMusicApp(self.nowPlayingSourceAppBundleID)) return YES;
+    NSString *title = [self lyricsTitle];
+    // 多 P 合集的分集标题未知时先不查，页面脚本随后会回传真实分集
+    if (!self.pagePartTitle.length && LyricsTitleLooksLikeCompilation(title)) return NO;
     if (self.artistText.length) return YES;
-    return LyricsTitleLooksLikeMusic([self lyricsTitle]);
+    return LyricsTitleLooksLikeMusic(title);
 }
 
 - (void)lyricsTrackDidChangeIfNeeded {
@@ -5513,95 +5576,103 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     for (NSString *identifier in sources) [names addObject:LyricsSourceName(identifier)];
     Log(@"lyrics: looking up \"%@\" / \"%@\" (%.0fs) via %@", cleanedTitle, artist, duration,
         names.count ? [names componentsJoinedByString:@" → "] : @"(all sources disabled)");
-    [self runLyricsLookupAtIndex:0
-                         sources:sources
-                           title:cleanedTitle
-                          artist:artist
-                        duration:duration
-                        variants:variants
-                        rawTitle:title
-                      generation:generation
-                  wordTimingOnly:NO];
-}
-
-// 按用户设定的顺序逐个源查找；第一个可用结果立即显示。
-// wordTimingOnly：当前已经有普通 LRC 在显示，这里只继续找带逐词时间的版本，
-// 找到才替换，找不到就保持原样，不打断正在看的歌词。
-- (void)runLyricsLookupAtIndex:(NSUInteger)index
-                       sources:(NSArray<NSString *> *)sources
-                         title:(NSString *)title
-                        artist:(NSString *)artist
-                      duration:(double)duration
-                      variants:(NSArray<NSString *> *)variants
-                      rawTitle:(NSString *)rawTitle
-                    generation:(NSUInteger)generation
-                wordTimingOnly:(BOOL)wordTimingOnly {
-    if (generation != self.lyricsGeneration) return;
-    // LRCLIB 只有普通 LRC，不可能提供逐词时间：升级探测时跳过，省一次网络往返
-    if (wordTimingOnly) {
-        while (index < sources.count && [sources[index] isEqualToString:kLyricsSourceLRCLIB]) index += 1;
-    }
-    if (index >= sources.count) {
-        if (!wordTimingOnly) {
-            if (self.lyricsTrackKey.length) {
-                if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
-                self.lyricsFailures[self.lyricsTrackKey] = @([NSDate timeIntervalSinceReferenceDate]);
-            }
-            self.lyricsLoading = NO;
-            [self updateLyricsDisplay];
-            Log(@"lyrics: no match for \"%@\"", [self lyricsTitle] ?: @"");
-        }
+    if (!sources.count) {
+        [self markLyricsLookupFailed];
         return;
     }
-    NSString *source = sources[index];
-    void (^completion)(NSArray<LyricsLine *> *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *name) {
-        if (generation != self.lyricsGeneration) return;
-        BOOL usable = lines.count > 0 && LyricsLinesHaveDisplayableText(lines);
-        BOOL hasWordTiming = usable && LyricsLinesHaveWordTiming(lines);
-        if (wordTimingOnly) {
-            if (hasWordTiming) {
-                Log(@"lyrics: word-timed upgrade via %@ for \"%@\"", name, self.titleText ?: @"");
-                [self applyLyricsLines:lines source:name];
-            } else {
-                [self runLyricsLookupAtIndex:index + 1
-                                     sources:sources
-                                       title:title
-                                      artist:artist
-                                    duration:duration
-                                    variants:variants
-                                    rawTitle:rawTitle
-                                  generation:generation
-                              wordTimingOnly:YES];
-            }
-            return;
-        }
-        if (usable) {
-            [self applyLyricsLines:lines source:name];
-            // 普通 LRC 先上屏；后面的源如果有逐词版本，在后台替换
-            if (!hasWordTiming && index + 1 < sources.count) {
-                Log(@"lyrics: %@ has no word timing, probing remaining sources", name);
-                [self runLyricsLookupAtIndex:index + 1
-                                     sources:sources
-                                       title:title
-                                      artist:artist
-                                    duration:duration
-                                    variants:variants
-                                    rawTitle:rawTitle
-                                  generation:generation
-                              wordTimingOnly:YES];
-            }
-            return;
-        }
-        [self runLyricsLookupAtIndex:index + 1
-                             sources:sources
-                               title:title
-                              artist:artist
-                            duration:duration
-                            variants:variants
-                            rawTitle:rawTitle
-                          generation:generation
-                      wordTimingOnly:NO];
+
+    // 所有启用的源并行查询：先收口 0.45 秒，按“匹配分 > 逐词 > 源优先级”选最优再上屏；
+    // 更慢但明显更好的结果（例如酷狗 KRC）到达后仍会替换，慢源不会阻塞首屏
+    __block double bestScore = -1;
+    __block BOOL bestWordTiming = NO;
+    __block NSUInteger bestIndex = NSUIntegerMax;
+    __block NSArray<LyricsLine *> *bestLines = nil;
+    __block NSString *bestName = nil;
+    __block BOOL applied = NO;
+    __block BOOL failed = NO;
+    __block BOOL deadlinePassed = NO;
+    __block NSUInteger finished = 0;
+    NSUInteger sourceCount = sources.count;
+
+    void (^applyBest)(void) = ^{
+        if (applied || !bestLines) return;
+        applied = YES;
+        [self applyLyricsLines:bestLines source:bestName];
     };
+
+    void (^evaluate)(NSArray<LyricsLine *> *, NSString *, double, NSUInteger) =
+        ^(NSArray<LyricsLine *> *lines, NSString *name, double score, NSUInteger index) {
+        if (generation != self.lyricsGeneration) return;
+        finished += 1;
+        BOOL usable = lines.count > 0 && LyricsLinesHaveDisplayableText(lines);
+        if (usable) {
+            BOOL wordTiming = LyricsLinesHaveWordTiming(lines);
+            if (LyricsCandidateBetter(score, wordTiming, index, bestScore, bestWordTiming, bestIndex)) {
+                bestScore = score;
+                bestWordTiming = wordTiming;
+                bestIndex = index;
+                bestLines = lines;
+                bestName = name;
+                if (applied) [self applyLyricsLines:lines source:name];
+            }
+        }
+        if (!applied && deadlinePassed) applyBest();
+        if (!failed && finished >= sourceCount && !applied && !bestLines) {
+            failed = YES;
+            [self markLyricsLookupFailed];
+        }
+    };
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != self.lyricsGeneration) return;
+        deadlinePassed = YES;
+        applyBest();
+    });
+    // 兜底：极端情况下所有源都长时间不回调，也不能让面板一直停在“正在查找”
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != self.lyricsGeneration) return;
+        if (!applied && !bestLines && !failed) {
+            failed = YES;
+            [self markLyricsLookupFailed];
+        }
+    });
+
+    for (NSUInteger index = 0; index < sources.count; index++) {
+        NSString *source = sources[index];
+        [self startLyricsSource:source
+                          title:cleanedTitle
+                         artist:artist
+                       duration:duration
+                       variants:variants
+                       rawTitle:title
+                     generation:generation
+                     completion:^(NSArray<LyricsLine *> *lines, NSString *name, double score) {
+            evaluate(lines, name, score, index);
+        }];
+    }
+}
+
+- (void)markLyricsLookupFailed {
+    if (self.lyricsTrackKey.length) {
+        if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
+        self.lyricsFailures[self.lyricsTrackKey] = @([NSDate timeIntervalSinceReferenceDate]);
+    }
+    self.lyricsLoading = NO;
+    [self updateLyricsDisplay];
+    Log(@"lyrics: no match for \"%@\"", [self lyricsTitle] ?: @"");
+}
+
+// 启动单个源的查询；结果统一通过 completion(lines, source, score) 回调
+- (void)startLyricsSource:(NSString *)source
+                    title:(NSString *)title
+                   artist:(NSString *)artist
+                 duration:(double)duration
+                 variants:(NSArray<NSString *> *)variants
+                 rawTitle:(NSString *)rawTitle
+               generation:(NSUInteger)generation
+               completion:(void (^)(NSArray<LyricsLine *> *, NSString *, double))completion {
     Log(@"lyrics: trying %@", LyricsSourceName(source));
     if ([source isEqualToString:kLyricsSourceLRCLIB]) {
         [self lrclibLookupTitle:title artist:artist duration:duration variants:variants
@@ -5616,7 +5687,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [self kugouLookupTitle:title artist:artist duration:duration variants:variants
                       rawTitle:rawTitle generation:generation completion:completion];
     } else {
-        completion(nil, source);
+        completion(nil, LyricsSourceName(source), 0);
     }
 }
 
@@ -5663,10 +5734,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                  variants:(NSArray<NSString *> *)variants
                  rawTitle:(NSString *)rawTitle
                generation:(NSUInteger)generation
-               completion:(void (^)(NSArray<LyricsLine *> *, NSString *source))completion {
-    void (^finish)(NSArray *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *source) {
+               completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+    void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source);
+            completion(lines, source, score);
         });
     };
 
@@ -5678,7 +5749,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             NSURL *url = LyricsURL(@"lrclib.net", @"/api/search",
                                    @[ [NSURLQueryItem queryItemWithName:@"q" value:query] ]);
             if (!url) {
-                finish(nil, @"LRCLIB");
+                finish(nil, @"LRCLIB", 0);
                 return;
             }
             NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -5688,7 +5759,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 (void)status;
                 if (generation != self.lyricsGeneration) return;
                 if (![json isKindOfClass:[NSArray class]]) {
-                    finish(nil, @"LRCLIB");
+                    finish(nil, @"LRCLIB", 0);
                     return;
                 }
                 double bestScore = 0;
@@ -5727,13 +5798,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 Log(@"lyrics: LRCLIB search hit \"%@\" (score %.2f)", bestName, bestScore);
                 NSArray<LyricsLine *> *lines = ParseSyncedLyrics(bestLyrics);
                 if (lines.count) {
-                    finish(lines, @"LRCLIB");
+                    finish(lines, @"LRCLIB", bestScore);
                 } else {
                     next();
                 }
             }];
         } completion:^{
-            finish(nil, @"LRCLIB");
+            finish(nil, @"LRCLIB", 0);
         }];
     };
 
@@ -5770,7 +5841,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 NSArray<LyricsLine *> *lines = ParseSyncedLyrics(synced);
                 if (lines.count) {
                     Log(@"lyrics: LRCLIB get hit \"%@\"", dict[@"trackName"] ?: title);
-                    finish(lines, @"LRCLIB");
+                    NSString *hitTitle = dict[@"trackName"] ?: title;
+                    NSString *hitArtist = dict[@"artistName"] ?: artist;
+                    double hitScore = LyricsMatchScore(hitTitle, hitArtist, duration, variants, artist, duration);
+                    finish(lines, @"LRCLIB", hitScore);
                     return;
                 }
             }
@@ -5786,10 +5860,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                   variants:(NSArray<NSString *> *)variants
                   rawTitle:(NSString *)rawTitle
                 generation:(NSUInteger)generation
-                completion:(void (^)(NSArray<LyricsLine *> *, NSString *source))completion {
-    void (^finish)(NSArray *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *source) {
+                completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+    void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source);
+            completion(lines, source, score);
         });
     };
 
@@ -5916,14 +5990,14 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 }
                 if (lines.count) {
                     Log(@"lyrics: NetEase hit \"%@\" (score %.2f, %@)", bestName, bestScore, format);
-                    finish(lines, @"NetEase");
+                    finish(lines, @"NetEase", bestScore);
                 } else {
                     next();
                 }
             }];
         }];
     } completion:^{
-        finish(nil, @"NetEase");
+        finish(nil, @"NetEase", 0);
     }];
 }
 
@@ -5934,10 +6008,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
              variants:(NSArray<NSString *> *)variants
              rawTitle:(NSString *)rawTitle
            generation:(NSUInteger)generation
-           completion:(void (^)(NSArray<LyricsLine *> *, NSString *source))completion {
-    void (^finish)(NSArray *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *source) {
+           completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+    void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source);
+            completion(lines, source, score);
         });
     };
 
@@ -5952,7 +6026,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             [NSURLQueryItem queryItemWithName:@"w" value:query],
         ]);
         if (!url) {
-            finish(nil, @"QQ Music");
+            finish(nil, @"QQ Music", 0);
             return;
         }
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -6037,7 +6111,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                     [NSURLQueryItem queryItemWithName:@"g_tk" value:@"5381"],
                 ]);
                 if (!lyricURL) {
-                    finish(nil, @"QQ Music");
+                    finish(nil, @"QQ Music", 0);
                     return;
                 }
                 NSMutableURLRequest *lyricRequest = [NSMutableURLRequest requestWithURL:lyricURL];
@@ -6055,7 +6129,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                     NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
                     if (lines.count) {
                         Log(@"lyrics: QQ Music hit \"%@\" (score %.2f, LRC)", bestName, bestScore);
-                        finish(lines, @"QQ Music");
+                        finish(lines, @"QQ Music", bestScore);
                     } else {
                         next();
                     }
@@ -6112,7 +6186,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 }
                 if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
                     Log(@"lyrics: QQ Music QRC hit \"%@\" (score %.2f)", bestName, bestScore);
-                    finish(lines, @"QQ Music");
+                    finish(lines, @"QQ Music", bestScore);
                 } else {
                     Log(@"lyrics: QQ Music QRC unavailable for \"%@\", falling back to LRC", bestName);
                     fetchLRC();
@@ -6120,7 +6194,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             }];
         }];
     } completion:^{
-        finish(nil, @"QQ Music");
+        finish(nil, @"QQ Music", 0);
     }];
 }
 
@@ -6131,10 +6205,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 variants:(NSArray<NSString *> *)variants
                 rawTitle:(NSString *)rawTitle
               generation:(NSUInteger)generation
-              completion:(void (^)(NSArray<LyricsLine *> *, NSString *source))completion {
-    void (^finish)(NSArray *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *source) {
+              completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+    void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source);
+            completion(lines, source, score);
         });
     };
 
@@ -6153,7 +6227,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             [NSURLQueryItem queryItemWithName:@"privilege_filter" value:@"0"],
         ]);
         if (!url) {
-            finish(nil, @"Kugou Music");
+            finish(nil, @"Kugou Music", 0);
             return;
         }
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -6225,7 +6299,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                                 next:next];
         }];
     } completion:^{
-        finish(nil, @"Kugou Music");
+        finish(nil, @"Kugou Music", 0);
     }];
 }
 
@@ -6238,7 +6312,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                   variants:(NSArray<NSString *> *)variants
                     manual:(BOOL)manual
                 generation:(NSUInteger)generation
-                    finish:(void (^)(NSArray<LyricsLine *> *, NSString *))finish
+                    finish:(void (^)(NSArray<LyricsLine *> *, NSString *, double))finish
                       next:(void (^)(void))next {
     NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithArray:@[
         [NSURLQueryItem queryItemWithName:@"ver" value:@"1"],
@@ -6367,7 +6441,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
                 if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
                     Log(@"lyrics: Kugou Music hit \"%@\" (score %.2f, LRC)", title, bestScore);
-                    finish(lines, @"Kugou Music");
+                    finish(lines, @"Kugou Music", bestScore);
                 } else {
                     next();
                 }
@@ -6390,7 +6464,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             NSArray<LyricsLine *> *lines = ParseKugouKRCContent(krc);
             if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
                 Log(@"lyrics: Kugou Music KRC hit \"%@\" (score %.2f)", title, bestScore);
-                finish(lines, @"Kugou Music");
+                finish(lines, @"Kugou Music", bestScore);
                 return;
             }
             // 接口在无 KRC 时可能直接回普通 LRC
@@ -6405,7 +6479,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             lines = ParseSyncedLyrics(lrc);
             if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
                 Log(@"lyrics: Kugou Music hit \"%@\" (score %.2f, LRC)", title, bestScore);
-                finish(lines, @"Kugou Music");
+                finish(lines, @"Kugou Music", bestScore);
             } else {
                 fetchLRC();
             }
