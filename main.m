@@ -5,6 +5,7 @@
 #import <ImageIO/ImageIO.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <string.h>
 
 typedef void (^MRNowPlayingInfoBlock)(CFDictionaryRef information);
 typedef void (*MRGetNowPlayingInfoFn)(dispatch_queue_t queue, MRNowPlayingInfoBlock block);
@@ -270,6 +271,35 @@ static NSString *PageTitleJS(void) {
             "return (t||'').trim();}";
 }
 
+// B 站多 P / 合集的“视频选集”列表里，当前播放的那一集标题。
+// 系统 Now Playing 标题常常是整个合集名，只有这个分集标题才是真实歌名。
+// 兼容老版 .list-box 和新版 .video-pod / .video-episode-card 两套结构。
+static NSString *PagePartTitleJS(void) {
+    return @"function partTitle(){"
+            "function txt(el){if(!el)return '';var s=String(el.textContent||'').trim();return s.replace(/\\|/g,' ');}"
+            "try{var t=txt(document.querySelector("
+            "'.video-pod__list .video-pod__item.active .title-txt,"
+            ".video-pod__list .video-pod__item.active .title,"
+            ".video-pod__item--active .title-txt,.video-pod__item--active .title,"
+            ".video-pod__item.active .title-txt,.video-pod__item.active .title'));"
+            "if(t)return t;}catch(e){}"
+            "try{var mark=document.querySelector('.video-episode-card__info--playing');"
+            "if(mark){var card=mark.closest('.video-episode-card')||mark.parentElement;"
+            "var t=txt(card&&card.querySelector('.video-episode-card__title,.title-txt,.title'));"
+            "if(t)return t;}}catch(e){}"
+            "try{var t=txt(document.querySelector('.list-box li.active .title,.list-box li.on .title'));"
+            "if(t)return t;}catch(e){}"
+            "try{var t=txt(document.querySelector('.list-box li.active a,.list-box li.on a'));"
+            "if(t)return t;}catch(e){}"
+            "try{var s=window.__INITIAL_STATE__,vd=s&&s.videoData,ps=vd&&vd.pages;"
+            "if(ps&&ps.length>1){var idx=0;"
+            "var m=location.search.match(/[?&]p=(\\d+)/);"
+            "if(m)idx=parseInt(m[1],10)-1;"
+            "else if(typeof s.p==='number'&&s.p>0)idx=s.p-1;"
+            "var pg=ps[idx]||ps[0];if(pg&&pg.part)return String(pg.part).replace(/\\|/g,' ');}}catch(e){}"
+            "return '';}";
+}
+
 // 在页面中挑选最可能是"正在播放"的 video（含同源 iframe），返回 "倍速|播放状态|站点|页面标题"
 static NSString *PickerJS(NSString *action) {
     return [NSString stringWithFormat:
@@ -376,14 +406,14 @@ static NSString *ArtworkJS(void) {
 }
 
 // 读取当前视频的真实倍速、播放状态和播放位置快照，返回
-// "倍速|playing/paused|站点|currentTime|Date.now()|页面标题"。
+// "倍速|playing/paused|站点|currentTime|Date.now()|页面标题|当前分集标题"。
 // currentTime 和浏览器时间戳成对返回，主线程可以按真实流逝时间把位置补到“现在”
 static NSString *PageStateJS(void) {
     return [NSString stringWithFormat:
-        @"(function(){%@%@var v=pick();if(!v)return 'none';"
+        @"(function(){%@%@%@var v=pick();if(!v)return 'none';"
          "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'"
-         "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(Date.now())+'|'+pageTitle();})()",
-        PickerScannerJS(), PageTitleJS()];
+         "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(Date.now())+'|'+pageTitle()+'|'+partTitle();})()",
+        PickerScannerJS(), PageTitleJS(), PagePartTitleJS()];
 }
 
 // 站点自带选择器 + aria-label/文本兜底的“下一集/上一集”
@@ -559,7 +589,11 @@ static NSString *EpisodeJS(BOOL forward) {
 @interface LyricsLine : NSObject
 @property (nonatomic, assign) double time;
 @property (nonatomic, copy) NSString *text;
-// 增强型 LRC 的逐词时间（相对行首，秒）与对应字符位置；没有标签时为 nil
+// 该行自己的演唱时长（秒）；逐词源会带这个值，普通 LRC 为 0
+@property (nonatomic, assign) double duration;
+// 作词/作曲/制作等非歌词行：保留时间轴但不出现在歌词位
+@property (nonatomic, assign) BOOL disabled;
+// 增强型 LRC / 逐词源的词尾时间（相对行首，秒）与对应字符位置；没有逐词数据时为 nil
 @property (nonatomic, copy) NSArray<NSNumber *> *wordTimes;
 @property (nonatomic, copy) NSArray<NSNumber *> *wordIndices;
 @end
@@ -627,9 +661,237 @@ static NSString *LyricsSimplifiedText(NSString *text) {
     return changed ? [mutable copy] : text;
 }
 
+// 没有逐词数据时给整行估一个演唱时长：中文按字、英文按词，避免把间奏也算进这一句
+static double LyricsEstimatedLineDuration(NSString *text) {
+    if (!text.length) return 0;
+    NSUInteger cjk = 0;
+    NSUInteger latinChars = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if ((c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)) {
+            cjk++;
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            latinChars++;
+        }
+    }
+    double duration = 0.6 + 0.24 * (double)cjk + 0.07 * (double)latinChars;
+    return MAX(1.0, MIN(9.0, duration));
+}
+
+// 作词/作曲/制作/混音等制作信息不是歌词：保留在时间轴上但不显示
+static BOOL LyricsLineLooksLikeCredit(NSString *text) {
+    NSString *trimmed = [(text ?: @"") stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) return NO;
+    static NSArray<NSString *> *chineseKeys;
+    static NSArray<NSString *> *englishKeys;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 长词排在短词前面，避免「制作人」被「制作」抢先匹配后漏判分隔符
+        chineseKeys = @[@"制作人", @"录音室", @"錄音室", @"录音师", @"錄音師", @"混音师", @"混音師",
+                        @"母带工程师", @"母帶工程師", @"录音工程师", @"錄音工程師",
+                        @"制作助理", @"製作助理", @"制作统筹", @"製作統籌",
+                        @"和声编写", @"和聲編寫", @"合声编写", @"合聲編寫", @"弦乐编写", @"弦樂編寫",
+                        @"人声编辑", @"人聲編輯", @"出品人", @"发行人", @"發行人", @"封面设计", @"封面設計",
+                        @"作词", @"作詞", @"作曲", @"编曲", @"編曲", @"监制", @"監製",
+                        @"混音", @"母带", @"母帶", @"录音", @"錄音", @"和声", @"和聲", @"合声", @"合聲",
+                        @"编唱", @"編唱", @"监唱", @"監唱", @"配唱", @"人声", @"人聲",
+                        @"演唱", @"原唱", @"出品", @"发行", @"發行", @"统筹", @"統籌",
+                        @"企划", @"企劃", @"策划", @"策劃", @"封面", @"设计", @"設計",
+                        @"校对", @"校對", @"翻译", @"翻譯", @"词曲", @"詞曲",
+                        @"吉他", @"贝斯", @"貝斯", @"鼓", @"弦乐", @"弦樂",
+                        @"制作", @"製作", @"词", @"詞", @"曲"];
+        englishKeys = @[@"lyrics video", @"lyrics", @"lyric", @"music video",
+                        @"composer", @"composed", @"arranger", @"arranged",
+                        @"producer", @"produced", @"mixing", @"mixed", @"mastering", @"mastered",
+                        @"recording", @"recorded", @"writer", @"written", @"vocals", @"vocal",
+                        @"guitar", @"bass", @"drums", @"strings", @"publisher", @"label",
+                        @"music", @"op", @"sp"];
+    });
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    static NSCharacterSet *separators;
+    static dispatch_once_t separatorToken;
+    dispatch_once(&separatorToken, ^{
+        separators = [NSCharacterSet characterSetWithCharactersInString:@":：·-—–"];
+    });
+    NSString *lower = trimmed.lowercaseString;
+    for (NSString *key in chineseKeys) {
+        if (![trimmed hasPrefix:key]) continue;
+        if (trimmed.length == key.length) return YES;
+        unichar next = [trimmed characterAtIndex:key.length];
+        if ([spaces characterIsMember:next] || [separators characterIsMember:next]) {
+            return YES;
+        }
+    }
+    for (NSString *key in englishKeys) {
+        if (![lower hasPrefix:key]) continue;
+        if (lower.length == key.length) return YES;
+        NSString *rest = [lower substringFromIndex:key.length];
+        NSString *restTrimmed = [rest stringByTrimmingCharactersInSet:spaces];
+        if ([restTrimmed hasPrefix:@":"] || [restTrimmed hasPrefix:@"："] ||
+            [restTrimmed hasPrefix:@"by"] || [restTrimmed hasPrefix:@"at"] ||
+            [restTrimmed hasPrefix:@"&"]) {
+            return YES;
+        }
+        if ([rest containsString:@":"] || [rest containsString:@"："]) return YES;
+    }
+    // 「混音录音室 : X」「录音助理：X」这类前缀不完全是关键词，但冒号左边仍能看出是制作信息
+    NSUInteger scanLength = MIN(trimmed.length, (NSUInteger)24);
+    NSRange scan = NSMakeRange(0, scanLength);
+    NSRange colon = [trimmed rangeOfString:@"：" options:0 range:scan];
+    if (colon.location == NSNotFound) colon = [trimmed rangeOfString:@":" options:0 range:scan];
+    if (colon.location != NSNotFound) {
+        NSString *left = [trimmed substringToIndex:colon.location];
+        for (NSString *key in chineseKeys) {
+            // 单字「曲」「词」只认行首，避免「曲终人散：…」这类正文被误判
+            if (key.length >= 2 && [left containsString:key]) return YES;
+        }
+    }
+    return NO;
+}
+
+// 只有省略号/破折号/分隔符的行在 LRC 里通常表示间奏，按空行处理
+static BOOL LyricsTextIsOnlyDecoration(NSString *text) {
+    if (!text.length) return NO;
+    static NSCharacterSet *allowed;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowed = [NSCharacterSet characterSetWithCharactersInString:@"…⋯.-—–·•~～、,，。.．:：/／|｜♪♫ 　\t"];
+    });
+    for (NSUInteger i = 0; i < text.length; i++) {
+        if (![allowed characterIsMember:[text characterAtIndex:i]]) return NO;
+    }
+    return YES;
+}
+
+// 由逐词片段的「字符结束位置 + 相对时间」构造一行；自动去掉首尾空白并修正下标
+static LyricsLine *LyricsLineFromSegments(NSString *rawText,
+                                          NSArray<NSNumber *> *segmentEnds,
+                                          NSArray<NSNumber *> *segmentTimes,
+                                          double position,
+                                          double duration) {
+    NSString *source = rawText ?: @"";
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger lead = 0;
+    while (lead < source.length && [spaces characterIsMember:[source characterAtIndex:lead]]) lead++;
+    NSUInteger trail = source.length;
+    while (trail > lead && [spaces characterIsMember:[source characterAtIndex:trail - 1]]) trail--;
+    NSString *text = [source substringWithRange:NSMakeRange(lead, trail - lead)];
+    if (LyricsTextIsOnlyDecoration(text)) text = @"";
+
+    LyricsLine *entry = [[LyricsLine alloc] init];
+    entry.time = position;
+    entry.duration = duration > 0 && isfinite(duration) ? duration : 0;
+    entry.text = text;
+    if (!text.length) return entry;
+    entry.disabled = LyricsLineLooksLikeCredit(text);
+
+    if (segmentEnds.count >= 2 && segmentEnds.count == segmentTimes.count) {
+        NSMutableArray<NSNumber *> *times = [NSMutableArray arrayWithCapacity:segmentEnds.count];
+        NSMutableArray<NSNumber *> *indices = [NSMutableArray arrayWithCapacity:segmentEnds.count];
+        double previous = 0;
+        double limit = entry.duration > 0 ? entry.duration : CGFLOAT_MAX;
+        for (NSUInteger i = 0; i < segmentEnds.count; i++) {
+            NSInteger index = (NSInteger)segmentEnds[i].unsignedIntegerValue - (NSInteger)lead;
+            index = MAX(0, MIN((NSInteger)text.length, index));
+            double time = segmentTimes[i].doubleValue;
+            if (!isfinite(time)) continue;
+            time = MIN(MAX(time, previous), limit);
+            previous = time;
+            [indices addObject:@((NSUInteger)index)];
+            [times addObject:@(MAX(0.0, time))];
+        }
+        if (times.count >= 2) {
+            entry.wordTimes = times;
+            entry.wordIndices = indices;
+        }
+    }
+    return entry;
+}
+
+// QRC 解密结果是一段 XML，真正歌词在 LyricContent 属性里，且换行等被转义
+static NSString *LyricsUnescapeXMLText(NSString *text) {
+    if (!text.length) return text;
+    NSMutableString *result = [text mutableCopy];
+    NSArray<NSArray<NSString *> *> *pairs = @[
+        @[@"&#10;", @"\n"], @[@"&#13;", @"\r"], @[@"&#32;", @" "], @[@"&#39;", @"'"],
+        @[@"&#40;", @"("], @[@"&#41;", @")"], @[@"&#45;", @"-"], @[@"&#46;", @"."],
+        @[@"&#58;", @":"], @[@"&#64;", @"@"], @[@"&#95;", @"_"], @[@"&#124;", @"|"],
+        @[@"&quot;", @"\""], @[@"&apos;", @"'"], @[@"&lt;", @"<"], @[@"&gt;", @">"],
+        @[@"&amp;", @"&"],
+    ];
+    for (NSArray<NSString *> *pair in pairs) {
+        [result replaceOccurrencesOfString:pair[0] withString:pair[1]
+                                   options:0 range:NSMakeRange(0, result.length)];
+    }
+    return result;
+}
+
+// QRC / YRC / KRC 的行头都是 [起始毫秒,时长毫秒]
+static NSArray<NSTextCheckingResult *> *LyricsWordLineHeaders(NSString *content) {
+    static NSRegularExpression *regex;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d+),(\\d+)\\]" options:0 error:nil];
+    });
+    return [regex matchesInString:content options:0 range:NSMakeRange(0, content.length)];
+}
+
+// 同一时刻可能有空行/制作信息/正文：让正文排在最后，二分查找选中的就是正文
+static NSArray<LyricsLine *> *LyricsSortedLines(NSMutableArray<LyricsLine *> *lines) {
+    [lines sortUsingComparator:^NSComparisonResult(LyricsLine *a, LyricsLine *b) {
+        if (a.time < b.time) return NSOrderedAscending;
+        if (a.time > b.time) return NSOrderedDescending;
+        BOOL aActive = !a.disabled && a.text.length > 0;
+        BOOL bActive = !b.disabled && b.text.length > 0;
+        if (aActive != bActive) return aActive ? NSOrderedDescending : NSOrderedAscending;
+        return NSOrderedSame;
+    }];
+    return lines;
+}
+
+static BOOL LyricsLineDisplayable(LyricsLine *line) {
+    return line && !line.disabled && line.text.length > 0;
+}
+
+static NSInteger LyricsPreviousDisplayableIndex(NSArray<LyricsLine *> *lines, NSInteger index) {
+    NSInteger start = MIN(index, (NSInteger)lines.count - 1);
+    for (NSInteger i = start; i >= 0; i--) {
+        if (LyricsLineDisplayable(lines[i])) return i;
+    }
+    return -1;
+}
+
+static NSInteger LyricsNextDisplayableIndex(NSArray<LyricsLine *> *lines, NSInteger index) {
+    for (NSInteger i = MAX(index, 0); i < (NSInteger)lines.count; i++) {
+        if (LyricsLineDisplayable(lines[i])) return i;
+    }
+    return -1;
+}
+
+// 下一个会改变界面状态的行：空行也算，制作信息不算
+static NSInteger LyricsNextActiveIndex(NSArray<LyricsLine *> *lines, NSInteger index) {
+    for (NSInteger i = MAX(index, 0); i < (NSInteger)lines.count; i++) {
+        if (!lines[i].disabled) return i;
+    }
+    return -1;
+}
+
+// 制作信息行的当前歌词要往回找；中途遇到空行说明已经进入间奏，不能再往回越
+static NSInteger LyricsCurrentIndexByWalkingBack(NSArray<LyricsLine *> *lines, NSInteger index) {
+    for (NSInteger i = index; i >= 0; i--) {
+        LyricsLine *line = lines[i];
+        if (line.disabled) continue;
+        if (!line.text.length) return -1;
+        return i;
+    }
+    return -1;
+}
+
 // 解析 LRC：支持一行多个时间标签、[offset] 校准、逐字标签；返回按时间排序的行
 static NSArray<LyricsLine *> *ParseSyncedLyrics(NSString *content) {
     if (!content.length) return nil;
+    if ([content hasPrefix:@"\uFEFF"]) content = [content substringFromIndex:1];
     NSMutableArray<LyricsLine *> *lines = [NSMutableArray array];
     __block double offset = 0;
     [content enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
@@ -676,13 +938,14 @@ static NSArray<LyricsLine *> *ParseSyncedLyrics(NSString *content) {
                                                                         withTemplate:@""]];
         }
         NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (!trimmed.length) return;
+        if (LyricsTextIsOnlyDecoration(trimmed)) trimmed = @"";
 
         for (NSTextCheckingResult *tag in tags) {
             LyricsLine *entry = [[LyricsLine alloc] init];
             entry.time = LyricsTagSeconds(line, tag);
             entry.text = trimmed;
-            if (wordTimesAbs.count >= 2) {
+            if (trimmed.length) entry.disabled = LyricsLineLooksLikeCredit(trimmed);
+            if (trimmed.length && wordTimesAbs.count >= 2) {
                 NSMutableArray<NSNumber *> *relative = [NSMutableArray arrayWithCapacity:wordTimesAbs.count];
                 NSMutableArray<NSNumber *> *indices = [NSMutableArray arrayWithCapacity:wordIndices.count];
                 for (NSUInteger i = 0; i < wordTimesAbs.count; i++) {
@@ -692,6 +955,8 @@ static NSArray<LyricsLine *> *ParseSyncedLyrics(NSString *content) {
                 }
                 entry.wordTimes = relative;
                 entry.wordIndices = indices;
+                double last = relative.lastObject.doubleValue;
+                if (last > 0) entry.duration = last + 0.3;
             }
             [lines addObject:entry];
         }
@@ -700,12 +965,433 @@ static NSArray<LyricsLine *> *ParseSyncedLyrics(NSString *content) {
     if (offset != 0) {
         for (LyricsLine *line in lines) line.time += offset;
     }
-    [lines sortUsingComparator:^NSComparisonResult(LyricsLine *a, LyricsLine *b) {
-        if (a.time < b.time) return NSOrderedAscending;
-        if (a.time > b.time) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    return lines;
+    return LyricsSortedLines(lines);
+}
+
+// 逐词格式（网易云 YRC / 酷狗 KRC / QQ QRC）通用解析：
+// 行头 [起始毫秒,时长毫秒]，行内标签带「词尾时间」和词尾前的文本。
+// tagBeforeText：YRC/KRC 的标签在词前，QRC 的标签在词后。
+// absoluteTagStart：YRC/QRC 的词起始是绝对毫秒，KRC 是相对行首。
+// accumulateTagDuration：网易云 klyric 的标签是 (0,词长)，需要逐词累加。
+static NSArray<LyricsLine *> *LyricsParseWordTimedContent(NSString *content,
+                                                          NSString *tagPattern,
+                                                          BOOL tagBeforeText,
+                                                          BOOL absoluteTagStart,
+                                                          BOOL accumulateTagDuration) {
+    if (!content.length) return nil;
+    if ([content hasPrefix:@"\uFEFF"]) content = [content substringFromIndex:1];
+    if (LyricsSimplifyEnabled()) content = LyricsSimplifiedText(content);
+    NSArray<NSTextCheckingResult *> *headers = LyricsWordLineHeaders(content);
+    if (!headers.count) return nil;
+    NSRegularExpression *tagRegex = [NSRegularExpression regularExpressionWithPattern:tagPattern
+                                                                             options:0 error:nil];
+    if (!tagRegex) return nil;
+    NSMutableArray<LyricsLine *> *lines = [NSMutableArray array];
+    for (NSUInteger h = 0; h < headers.count; h++) {
+        NSTextCheckingResult *header = headers[h];
+        double lineStart = [[content substringWithRange:[header rangeAtIndex:1]] doubleValue] / 1000.0;
+        double lineDuration = [[content substringWithRange:[header rangeAtIndex:2]] doubleValue] / 1000.0;
+        NSUInteger bodyStart = NSMaxRange(header.range);
+        NSUInteger bodyEnd = h + 1 < headers.count ? headers[h + 1].range.location : content.length;
+        if (bodyEnd < bodyStart) continue;
+        NSString *body = [content substringWithRange:NSMakeRange(bodyStart, bodyEnd - bodyStart)];
+        NSArray<NSTextCheckingResult *> *tags = [tagRegex matchesInString:body options:0
+                                                                   range:NSMakeRange(0, body.length)];
+        NSMutableString *raw = [NSMutableString string];
+        NSMutableArray<NSNumber *> *ends = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *times = [NSMutableArray array];
+
+        if (!tags.count) {
+            [raw appendString:body];
+        } else if (tagBeforeText) {
+            // 标签前的遗留文本（通常是空行/缩进）先算进正文，保持下标一致
+            if (tags.firstObject.range.location > 0) {
+                [raw appendString:[body substringToIndex:tags.firstObject.range.location]];
+            }
+            double accumulated = 0;
+            for (NSUInteger i = 0; i < tags.count; i++) {
+                NSTextCheckingResult *tag = tags[i];
+                NSUInteger start = NSMaxRange(tag.range);
+                NSUInteger end = i + 1 < tags.count ? tags[i + 1].range.location : body.length;
+                if (end > start) [raw appendString:[body substringWithRange:NSMakeRange(start, end - start)]];
+                double tagStart = [[body substringWithRange:[tag rangeAtIndex:1]] doubleValue] / 1000.0;
+                double tagDuration = [[body substringWithRange:[tag rangeAtIndex:2]] doubleValue] / 1000.0;
+                double relativeEnd;
+                if (accumulateTagDuration) {
+                    accumulated += tagDuration;
+                    relativeEnd = accumulated;
+                } else if (absoluteTagStart) {
+                    relativeEnd = tagStart - lineStart + tagDuration;
+                } else {
+                    relativeEnd = tagStart + tagDuration;
+                }
+                [ends addObject:@(raw.length)];
+                [times addObject:@(MAX(0.0, relativeEnd))];
+            }
+        } else {
+            // QRC：文本在前、标签在后；标签时间是这段文本的结束时间
+            NSUInteger cursor = 0;
+            for (NSTextCheckingResult *tag in tags) {
+                if (tag.range.location >= cursor) {
+                    [raw appendString:[body substringWithRange:NSMakeRange(cursor, tag.range.location - cursor)]];
+                }
+                double tagStart = [[body substringWithRange:[tag rangeAtIndex:1]] doubleValue] / 1000.0;
+                double tagDuration = [[body substringWithRange:[tag rangeAtIndex:2]] doubleValue] / 1000.0;
+                [ends addObject:@(raw.length)];
+                [times addObject:@(MAX(0.0, tagStart - lineStart + tagDuration))];
+                cursor = NSMaxRange(tag.range);
+            }
+            if (cursor < body.length) {
+                [raw appendString:[body substringFromIndex:cursor]];
+                [ends addObject:@(raw.length)];
+                [times addObject:@(MAX(0.0, lineDuration))];
+            }
+        }
+
+        LyricsLine *line = LyricsLineFromSegments(raw, ends, times, lineStart, lineDuration);
+        if (line) [lines addObject:line];
+    }
+    return lines.count ? LyricsSortedLines(lines) : nil;
+}
+
+static NSArray<LyricsLine *> *ParseNetEaseYRC(NSString *content) {
+    return LyricsParseWordTimedContent(content, @"\\((\\d+),(\\d+),0\\)", YES, YES, NO);
+}
+
+static NSArray<LyricsLine *> *ParseNetEaseKLYRIC(NSString *content) {
+    return LyricsParseWordTimedContent(content, @"\\((\\d+),(\\d+)\\)", YES, NO, YES);
+}
+
+static NSArray<LyricsLine *> *ParseKugouKRCContent(NSString *content) {
+    return LyricsParseWordTimedContent(content, @"<(\\d+),(\\d+),0>", YES, NO, NO);
+}
+
+static NSArray<LyricsLine *> *ParseQQQRCContent(NSString *content) {
+    return LyricsParseWordTimedContent(content, @"\\((\\d+),(\\d+)\\)", NO, YES, NO);
+}
+
+// QRC 解出来是带 XML 外壳的文本，歌词在 LyricContent 属性里
+static NSString *LyricsQRCContentFromXML(NSString *xml) {
+    if (!xml.length) return nil;
+    NSString *content = xml;
+    NSRange marker = [xml rangeOfString:@"LyricContent=\""];
+    if (marker.location != NSNotFound) {
+        NSUInteger start = NSMaxRange(marker);
+        NSRange closing = [xml rangeOfString:@"\"" options:0
+                                       range:NSMakeRange(start, xml.length - start)];
+        if (closing.location != NSNotFound) {
+            content = [xml substringWithRange:NSMakeRange(start, closing.location - start)];
+        }
+    }
+    content = LyricsUnescapeXMLText(content);
+    if ([content hasPrefix:@"\uFEFF"]) content = [content substringFromIndex:1];
+    return content;
+}
+
+static BOOL LyricsLinesHaveWordTiming(NSArray<LyricsLine *> *lines) {
+    for (LyricsLine *line in lines) {
+        if (line.wordTimes.count >= 2) return YES;
+    }
+    return NO;
+}
+
+static BOOL LyricsLinesHaveDisplayableText(NSArray<LyricsLine *> *lines) {
+    for (LyricsLine *line in lines) {
+        if (LyricsLineDisplayable(line)) return YES;
+    }
+    return NO;
+}
+
+#pragma mark - QQ QRC decryption
+
+// QQ QRC 用的是一套非标准 3DES（6 字节轮密钥），和 CommonCrypto 的 DES 不兼容。
+// 下面是经过验证的最小实现，只服务于 QRC 解密。
+static const uint8_t kQDESBox1[64] = {
+    0x0e, 0x04, 0x0d, 0x01, 0x02, 0x0f, 0x0b, 0x08, 0x03, 0x0a, 0x06, 0x0c, 0x05, 0x09, 0x00, 0x07,
+    0x00, 0x0f, 0x07, 0x04, 0x0e, 0x02, 0x0d, 0x01, 0x0a, 0x06, 0x0c, 0x0b, 0x09, 0x05, 0x03, 0x08,
+    0x04, 0x01, 0x0e, 0x08, 0x0d, 0x06, 0x02, 0x0b, 0x0f, 0x0c, 0x09, 0x07, 0x03, 0x0a, 0x05, 0x00,
+    0x0f, 0x0c, 0x08, 0x02, 0x04, 0x09, 0x01, 0x07, 0x05, 0x0b, 0x03, 0x0e, 0x0a, 0x00, 0x06, 0x0d,
+};
+static const uint8_t kQDESBox2[64] = {
+    0x0f, 0x01, 0x08, 0x0e, 0x06, 0x0b, 0x03, 0x04, 0x09, 0x07, 0x02, 0x0d, 0x0c, 0x00, 0x05, 0x0a,
+    0x03, 0x0d, 0x04, 0x07, 0x0f, 0x02, 0x08, 0x0f, 0x0c, 0x00, 0x01, 0x0a, 0x06, 0x09, 0x0b, 0x05,
+    0x00, 0x0e, 0x07, 0x0b, 0x0a, 0x04, 0x0d, 0x01, 0x05, 0x08, 0x0c, 0x06, 0x09, 0x03, 0x02, 0x0f,
+    0x0d, 0x08, 0x0a, 0x01, 0x03, 0x0f, 0x04, 0x02, 0x0b, 0x06, 0x07, 0x0c, 0x00, 0x05, 0x0e, 0x09,
+};
+static const uint8_t kQDESBox3[64] = {
+    0x0a, 0x00, 0x09, 0x0e, 0x06, 0x03, 0x0f, 0x05, 0x01, 0x0d, 0x0c, 0x07, 0x0b, 0x04, 0x02, 0x08,
+    0x0d, 0x07, 0x00, 0x09, 0x03, 0x04, 0x06, 0x0a, 0x02, 0x08, 0x05, 0x0e, 0x0c, 0x0b, 0x0f, 0x01,
+    0x0d, 0x06, 0x04, 0x09, 0x08, 0x0f, 0x03, 0x00, 0x0b, 0x01, 0x02, 0x0c, 0x05, 0x0a, 0x0e, 0x07,
+    0x01, 0x0a, 0x0d, 0x00, 0x06, 0x09, 0x08, 0x07, 0x04, 0x0f, 0x0e, 0x03, 0x0b, 0x05, 0x02, 0x0c,
+};
+static const uint8_t kQDESBox4[64] = {
+    0x07, 0x0d, 0x0e, 0x03, 0x00, 0x06, 0x09, 0x0a, 0x01, 0x02, 0x08, 0x05, 0x0b, 0x0c, 0x04, 0x0f,
+    0x0d, 0x08, 0x0b, 0x05, 0x06, 0x0f, 0x00, 0x03, 0x04, 0x07, 0x02, 0x0c, 0x01, 0x0a, 0x0e, 0x09,
+    0x0a, 0x06, 0x09, 0x00, 0x0c, 0x0b, 0x07, 0x0d, 0x0f, 0x01, 0x03, 0x0e, 0x05, 0x02, 0x08, 0x04,
+    0x03, 0x0f, 0x00, 0x06, 0x0a, 0x0a, 0x0d, 0x08, 0x09, 0x04, 0x05, 0x0b, 0x0c, 0x07, 0x02, 0x0e,
+};
+static const uint8_t kQDESBox5[64] = {
+    0x02, 0x0c, 0x04, 0x01, 0x07, 0x0a, 0x0b, 0x06, 0x08, 0x05, 0x03, 0x0f, 0x0d, 0x00, 0x0e, 0x09,
+    0x0e, 0x0b, 0x02, 0x0c, 0x04, 0x07, 0x0d, 0x01, 0x05, 0x00, 0x0f, 0x0a, 0x03, 0x09, 0x08, 0x06,
+    0x04, 0x02, 0x01, 0x0b, 0x0a, 0x0d, 0x07, 0x08, 0x0f, 0x09, 0x0c, 0x05, 0x06, 0x03, 0x00, 0x0e,
+    0x0b, 0x08, 0x0c, 0x07, 0x01, 0x0e, 0x02, 0x0d, 0x06, 0x0f, 0x00, 0x09, 0x0a, 0x04, 0x05, 0x03,
+};
+static const uint8_t kQDESBox6[64] = {
+    0x0c, 0x01, 0x0a, 0x0f, 0x09, 0x02, 0x06, 0x08, 0x00, 0x0d, 0x03, 0x04, 0x0e, 0x07, 0x05, 0x0b,
+    0x0a, 0x0f, 0x04, 0x02, 0x07, 0x0c, 0x09, 0x05, 0x06, 0x01, 0x0d, 0x0e, 0x00, 0x0b, 0x03, 0x08,
+    0x09, 0x0e, 0x0f, 0x05, 0x02, 0x08, 0x0c, 0x03, 0x07, 0x00, 0x04, 0x0a, 0x01, 0x0d, 0x0b, 0x06,
+    0x04, 0x03, 0x02, 0x0c, 0x09, 0x05, 0x0f, 0x0a, 0x0b, 0x0e, 0x01, 0x07, 0x06, 0x00, 0x08, 0x0d,
+};
+static const uint8_t kQDESBox7[64] = {
+    0x04, 0x0b, 0x02, 0x0e, 0x0f, 0x00, 0x08, 0x0d, 0x03, 0x0c, 0x09, 0x07, 0x05, 0x0a, 0x06, 0x01,
+    0x0d, 0x00, 0x0b, 0x07, 0x04, 0x09, 0x01, 0x0a, 0x0e, 0x03, 0x05, 0x0c, 0x02, 0x0f, 0x08, 0x06,
+    0x01, 0x04, 0x0b, 0x0d, 0x0c, 0x03, 0x07, 0x0e, 0x0a, 0x0f, 0x06, 0x08, 0x00, 0x05, 0x09, 0x02,
+    0x06, 0x0b, 0x0d, 0x08, 0x01, 0x04, 0x0a, 0x07, 0x09, 0x05, 0x00, 0x0f, 0x0e, 0x02, 0x03, 0x0c,
+};
+static const uint8_t kQDESBox8[64] = {
+    0x0d, 0x02, 0x08, 0x04, 0x06, 0x0f, 0x0b, 0x01, 0x0a, 0x09, 0x03, 0x0e, 0x05, 0x00, 0x0c, 0x07,
+    0x01, 0x0f, 0x0d, 0x08, 0x0a, 0x03, 0x07, 0x04, 0x0c, 0x05, 0x06, 0x0b, 0x00, 0x0e, 0x09, 0x02,
+    0x07, 0x0b, 0x04, 0x01, 0x09, 0x0c, 0x0e, 0x02, 0x00, 0x06, 0x0a, 0x0d, 0x0f, 0x03, 0x05, 0x08,
+    0x02, 0x01, 0x0e, 0x07, 0x04, 0x0a, 0x08, 0x0d, 0x0f, 0x0c, 0x09, 0x00, 0x03, 0x05, 0x06, 0x0b,
+};
+static const uint8_t kQDESKeyRndShift[16] = {
+    0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x01,
+};
+static const uint8_t kQDESKeyPermC[28] = {
+    0x38, 0x30, 0x28, 0x20, 0x18, 0x10, 0x08, 0x00,
+    0x39, 0x31, 0x29, 0x21, 0x19, 0x11, 0x09, 0x01,
+    0x3a, 0x32, 0x2a, 0x22, 0x1a, 0x12, 0x0a, 0x02,
+    0x3b, 0x33, 0x2b, 0x23,
+};
+static const uint8_t kQDESKeyPermD[28] = {
+    0x3e, 0x36, 0x2e, 0x26, 0x1e, 0x16, 0x0e, 0x06,
+    0x3d, 0x35, 0x2d, 0x25, 0x1d, 0x15, 0x0d, 0x05,
+    0x3c, 0x34, 0x2c, 0x24, 0x1c, 0x14, 0x0c, 0x04,
+    0x1b, 0x13, 0x0b, 0x03,
+};
+static const uint8_t kQDESKeyCompression[48] = {
+    0x0d, 0x10, 0x0a, 0x17, 0x00, 0x04, 0x02, 0x1b, 0x0e, 0x05, 0x14, 0x09, 0x16, 0x12, 0x0b, 0x03,
+    0x19, 0x07, 0x0f, 0x06, 0x1a, 0x13, 0x0c, 0x01, 0x28, 0x33, 0x1e, 0x24, 0x2e, 0x36, 0x1d, 0x27,
+    0x32, 0x2c, 0x20, 0x2f, 0x2b, 0x30, 0x26, 0x37, 0x21, 0x34, 0x2d, 0x29, 0x31, 0x23, 0x1c, 0x1f,
+};
+
+static uint32_t LyricsQDESBitNum(const uint8_t *data, uint32_t bit, uint32_t shift) {
+    return ((((uint32_t)data[bit / 32 * 4 + 3 - (bit % 32) / 8] >> (7 - (bit % 8))) & 1u) << shift);
+}
+static uint8_t LyricsQDESBitNumRight(uint32_t value, uint32_t bit, uint32_t shift) {
+    return (uint8_t)(((value >> (31 - bit)) & 1u) << shift);
+}
+static uint32_t LyricsQDESBitNumLeft(uint32_t value, uint32_t bit, uint32_t shift) {
+    return (((value << bit) & 0x80000000u) >> shift);
+}
+static uint8_t LyricsQDESBoxBit(uint8_t value) {
+    return (uint8_t)((value & 0x20) | ((value & 0x1f) >> 1) | ((value & 0x01) << 4));
+}
+
+static void LyricsQDESIP(uint32_t state[2], const uint8_t *in) {
+    state[0] = LyricsQDESBitNum(in,57,31)|LyricsQDESBitNum(in,49,30)|LyricsQDESBitNum(in,41,29)|LyricsQDESBitNum(in,33,28)|
+        LyricsQDESBitNum(in,25,27)|LyricsQDESBitNum(in,17,26)|LyricsQDESBitNum(in,9,25)|LyricsQDESBitNum(in,1,24)|
+        LyricsQDESBitNum(in,59,23)|LyricsQDESBitNum(in,51,22)|LyricsQDESBitNum(in,43,21)|LyricsQDESBitNum(in,35,20)|
+        LyricsQDESBitNum(in,27,19)|LyricsQDESBitNum(in,19,18)|LyricsQDESBitNum(in,11,17)|LyricsQDESBitNum(in,3,16)|
+        LyricsQDESBitNum(in,61,15)|LyricsQDESBitNum(in,53,14)|LyricsQDESBitNum(in,45,13)|LyricsQDESBitNum(in,37,12)|
+        LyricsQDESBitNum(in,29,11)|LyricsQDESBitNum(in,21,10)|LyricsQDESBitNum(in,13,9)|LyricsQDESBitNum(in,5,8)|
+        LyricsQDESBitNum(in,63,7)|LyricsQDESBitNum(in,55,6)|LyricsQDESBitNum(in,47,5)|LyricsQDESBitNum(in,39,4)|
+        LyricsQDESBitNum(in,31,3)|LyricsQDESBitNum(in,23,2)|LyricsQDESBitNum(in,15,1)|LyricsQDESBitNum(in,7,0);
+    state[1] = LyricsQDESBitNum(in,56,31)|LyricsQDESBitNum(in,48,30)|LyricsQDESBitNum(in,40,29)|LyricsQDESBitNum(in,32,28)|
+        LyricsQDESBitNum(in,24,27)|LyricsQDESBitNum(in,16,26)|LyricsQDESBitNum(in,8,25)|LyricsQDESBitNum(in,0,24)|
+        LyricsQDESBitNum(in,58,23)|LyricsQDESBitNum(in,50,22)|LyricsQDESBitNum(in,42,21)|LyricsQDESBitNum(in,34,20)|
+        LyricsQDESBitNum(in,26,19)|LyricsQDESBitNum(in,18,18)|LyricsQDESBitNum(in,10,17)|LyricsQDESBitNum(in,2,16)|
+        LyricsQDESBitNum(in,60,15)|LyricsQDESBitNum(in,52,14)|LyricsQDESBitNum(in,44,13)|LyricsQDESBitNum(in,36,12)|
+        LyricsQDESBitNum(in,28,11)|LyricsQDESBitNum(in,20,10)|LyricsQDESBitNum(in,12,9)|LyricsQDESBitNum(in,4,8)|
+        LyricsQDESBitNum(in,62,7)|LyricsQDESBitNum(in,54,6)|LyricsQDESBitNum(in,46,5)|LyricsQDESBitNum(in,38,4)|
+        LyricsQDESBitNum(in,30,3)|LyricsQDESBitNum(in,22,2)|LyricsQDESBitNum(in,14,1)|LyricsQDESBitNum(in,6,0);
+}
+
+static void LyricsQDESInvIP(const uint32_t state[2], uint8_t *out) {
+    memset(out, 0, 8);
+    out[3] = LyricsQDESBitNumRight(state[1],7,7)|LyricsQDESBitNumRight(state[0],7,6)|
+        LyricsQDESBitNumRight(state[1],15,5)|LyricsQDESBitNumRight(state[0],15,4)|
+        LyricsQDESBitNumRight(state[1],23,3)|LyricsQDESBitNumRight(state[0],23,2)|
+        LyricsQDESBitNumRight(state[1],31,1)|LyricsQDESBitNumRight(state[0],31,0);
+    out[2] = LyricsQDESBitNumRight(state[1],6,7)|LyricsQDESBitNumRight(state[0],6,6)|
+        LyricsQDESBitNumRight(state[1],14,5)|LyricsQDESBitNumRight(state[0],14,4)|
+        LyricsQDESBitNumRight(state[1],22,3)|LyricsQDESBitNumRight(state[0],22,2)|
+        LyricsQDESBitNumRight(state[1],30,1)|LyricsQDESBitNumRight(state[0],30,0);
+    out[1] = LyricsQDESBitNumRight(state[1],5,7)|LyricsQDESBitNumRight(state[0],5,6)|
+        LyricsQDESBitNumRight(state[1],13,5)|LyricsQDESBitNumRight(state[0],13,4)|
+        LyricsQDESBitNumRight(state[1],21,3)|LyricsQDESBitNumRight(state[0],21,2)|
+        LyricsQDESBitNumRight(state[1],29,1)|LyricsQDESBitNumRight(state[0],29,0);
+    out[0] = LyricsQDESBitNumRight(state[1],4,7)|LyricsQDESBitNumRight(state[0],4,6)|
+        LyricsQDESBitNumRight(state[1],12,5)|LyricsQDESBitNumRight(state[0],12,4)|
+        LyricsQDESBitNumRight(state[1],20,3)|LyricsQDESBitNumRight(state[0],20,2)|
+        LyricsQDESBitNumRight(state[1],28,1)|LyricsQDESBitNumRight(state[0],28,0);
+    out[7] = LyricsQDESBitNumRight(state[1],3,7)|LyricsQDESBitNumRight(state[0],3,6)|
+        LyricsQDESBitNumRight(state[1],11,5)|LyricsQDESBitNumRight(state[0],11,4)|
+        LyricsQDESBitNumRight(state[1],19,3)|LyricsQDESBitNumRight(state[0],19,2)|
+        LyricsQDESBitNumRight(state[1],27,1)|LyricsQDESBitNumRight(state[0],27,0);
+    out[6] = LyricsQDESBitNumRight(state[1],2,7)|LyricsQDESBitNumRight(state[0],2,6)|
+        LyricsQDESBitNumRight(state[1],10,5)|LyricsQDESBitNumRight(state[0],10,4)|
+        LyricsQDESBitNumRight(state[1],18,3)|LyricsQDESBitNumRight(state[0],18,2)|
+        LyricsQDESBitNumRight(state[1],26,1)|LyricsQDESBitNumRight(state[0],26,0);
+    out[5] = LyricsQDESBitNumRight(state[1],1,7)|LyricsQDESBitNumRight(state[0],1,6)|
+        LyricsQDESBitNumRight(state[1],9,5)|LyricsQDESBitNumRight(state[0],9,4)|
+        LyricsQDESBitNumRight(state[1],17,3)|LyricsQDESBitNumRight(state[0],17,2)|
+        LyricsQDESBitNumRight(state[1],25,1)|LyricsQDESBitNumRight(state[0],25,0);
+    out[4] = LyricsQDESBitNumRight(state[1],0,7)|LyricsQDESBitNumRight(state[0],0,6)|
+        LyricsQDESBitNumRight(state[1],8,5)|LyricsQDESBitNumRight(state[0],8,4)|
+        LyricsQDESBitNumRight(state[1],16,3)|LyricsQDESBitNumRight(state[0],16,2)|
+        LyricsQDESBitNumRight(state[1],24,1)|LyricsQDESBitNumRight(state[0],24,0);
+}
+
+static uint32_t LyricsQDESF(uint32_t state, const uint8_t key[6]) {
+    uint8_t block[6];
+    uint32_t t1 = LyricsQDESBitNumLeft(state,31,0)|((state&0xf0000000u)>>1)|LyricsQDESBitNumLeft(state,4,5)|
+        LyricsQDESBitNumLeft(state,3,6)|((state&0x0f000000u)>>3)|LyricsQDESBitNumLeft(state,8,11)|
+        LyricsQDESBitNumLeft(state,7,12)|((state&0x00f00000u)>>5)|LyricsQDESBitNumLeft(state,12,17)|
+        LyricsQDESBitNumLeft(state,11,18)|((state&0x000f0000u)>>7)|LyricsQDESBitNumLeft(state,16,23);
+    uint32_t t2 = LyricsQDESBitNumLeft(state,15,0)|((state&0x0000f000u)<<15)|LyricsQDESBitNumLeft(state,20,5)|
+        LyricsQDESBitNumLeft(state,19,6)|((state&0x00000f00u)<<13)|LyricsQDESBitNumLeft(state,24,11)|
+        LyricsQDESBitNumLeft(state,23,12)|((state&0x000000f0u)<<11)|LyricsQDESBitNumLeft(state,28,17)|
+        LyricsQDESBitNumLeft(state,27,18)|((state&0x0000000fu)<<9)|LyricsQDESBitNumLeft(state,0,23);
+    block[0] = (uint8_t)((t1 >> 24) & 0xff);
+    block[1] = (uint8_t)((t1 >> 16) & 0xff);
+    block[2] = (uint8_t)((t1 >> 8) & 0xff);
+    block[3] = (uint8_t)((t2 >> 24) & 0xff);
+    block[4] = (uint8_t)((t2 >> 16) & 0xff);
+    block[5] = (uint8_t)((t2 >> 8) & 0xff);
+    for (int i = 0; i < 6; i++) block[i] ^= key[i];
+    state = ((uint32_t)kQDESBox1[LyricsQDESBoxBit(block[0] >> 2)] << 28) |
+        ((uint32_t)kQDESBox2[LyricsQDESBoxBit(((block[0] & 0x03) << 4) | (block[1] >> 4))] << 24) |
+        ((uint32_t)kQDESBox3[LyricsQDESBoxBit(((block[1] & 0x0f) << 2) | (block[2] >> 6))] << 20) |
+        ((uint32_t)kQDESBox4[LyricsQDESBoxBit(block[2] & 0x3f)] << 16) |
+        ((uint32_t)kQDESBox5[LyricsQDESBoxBit(block[3] >> 2)] << 12) |
+        ((uint32_t)kQDESBox6[LyricsQDESBoxBit(((block[3] & 0x03) << 4) | (block[4] >> 4))] << 8) |
+        ((uint32_t)kQDESBox7[LyricsQDESBoxBit(((block[4] & 0x0f) << 2) | (block[5] >> 6))] << 4) |
+        (uint32_t)kQDESBox8[LyricsQDESBoxBit(block[5] & 0x3f)];
+    return LyricsQDESBitNumLeft(state,15,0)|LyricsQDESBitNumLeft(state,6,1)|LyricsQDESBitNumLeft(state,19,2)|
+        LyricsQDESBitNumLeft(state,20,3)|LyricsQDESBitNumLeft(state,28,4)|LyricsQDESBitNumLeft(state,11,5)|
+        LyricsQDESBitNumLeft(state,27,6)|LyricsQDESBitNumLeft(state,16,7)|LyricsQDESBitNumLeft(state,0,8)|
+        LyricsQDESBitNumLeft(state,14,9)|LyricsQDESBitNumLeft(state,22,10)|LyricsQDESBitNumLeft(state,25,11)|
+        LyricsQDESBitNumLeft(state,4,12)|LyricsQDESBitNumLeft(state,17,13)|LyricsQDESBitNumLeft(state,30,14)|
+        LyricsQDESBitNumLeft(state,9,15)|LyricsQDESBitNumLeft(state,1,16)|LyricsQDESBitNumLeft(state,7,17)|
+        LyricsQDESBitNumLeft(state,23,18)|LyricsQDESBitNumLeft(state,13,19)|LyricsQDESBitNumLeft(state,31,20)|
+        LyricsQDESBitNumLeft(state,26,21)|LyricsQDESBitNumLeft(state,2,22)|LyricsQDESBitNumLeft(state,8,23)|
+        LyricsQDESBitNumLeft(state,18,24)|LyricsQDESBitNumLeft(state,12,25)|LyricsQDESBitNumLeft(state,29,26)|
+        LyricsQDESBitNumLeft(state,5,27)|LyricsQDESBitNumLeft(state,21,28)|LyricsQDESBitNumLeft(state,10,29)|
+        LyricsQDESBitNumLeft(state,3,30)|LyricsQDESBitNumLeft(state,24,31);
+}
+
+static void LyricsQDESKeySetup(const uint8_t *key, uint8_t schedule[16][6], BOOL decrypt) {
+    uint32_t c = 0;
+    uint32_t d = 0;
+    for (uint32_t i = 0, j = 31; i < 28; i++, j--) c |= LyricsQDESBitNum(key, kQDESKeyPermC[i], j);
+    for (uint32_t i = 0, j = 31; i < 28; i++, j--) d |= LyricsQDESBitNum(key, kQDESKeyPermD[i], j);
+    for (uint32_t i = 0; i < 16; i++) {
+        uint32_t shift = kQDESKeyRndShift[i];
+        c = ((c << shift) | (c >> (28 - shift))) & 0xfffffff0u;
+        d = ((d << shift) | (d >> (28 - shift))) & 0xfffffff0u;
+        uint32_t target = decrypt ? 15 - i : i;
+        memset(schedule[target], 0, 6);
+        uint32_t j = 0;
+        for (; j < 24; j++) schedule[target][j / 8] |= LyricsQDESBitNumRight(c, kQDESKeyCompression[j], 7 - (j % 8));
+        for (; j < 48; j++) schedule[target][j / 8] |= LyricsQDESBitNumRight(d, kQDESKeyCompression[j] - 27, 7 - (j % 8));
+    }
+}
+
+static void LyricsQDESCrypt(const uint8_t in[8], uint8_t out[8], uint8_t schedule[16][6]) {
+    uint32_t state[2];
+    LyricsQDESIP(state, in);
+    for (int i = 0; i < 15; i++) {
+        uint32_t temp = state[1];
+        state[1] = LyricsQDESF(state[1], schedule[i]) ^ state[0];
+        state[0] = temp;
+    }
+    state[0] = LyricsQDESF(state[1], schedule[15]) ^ state[0];
+    LyricsQDESInvIP(state, out);
+}
+
+static void LyricsQDESTripleKeySetup(const uint8_t key[24], uint8_t schedule[3][16][6], BOOL decrypt) {
+    if (decrypt) {
+        LyricsQDESKeySetup(key + 16, schedule[0], YES);
+        LyricsQDESKeySetup(key + 8, schedule[1], NO);
+        LyricsQDESKeySetup(key, schedule[2], YES);
+    } else {
+        LyricsQDESKeySetup(key, schedule[0], NO);
+        LyricsQDESKeySetup(key + 8, schedule[1], YES);
+        LyricsQDESKeySetup(key + 16, schedule[2], NO);
+    }
+}
+
+static void LyricsQDESTripleCrypt(const uint8_t *in, uint8_t *out, uint8_t schedule[3][16][6]) {
+    LyricsQDESCrypt(in, out, schedule[0]);
+    LyricsQDESCrypt(out, out, schedule[1]);
+    LyricsQDESCrypt(out, out, schedule[2]);
+}
+
+// 十六进制文本 -> 字节；忽略空白和非十六进制字符
+static NSData *LyricsDataFromHexString(NSString *hex) {
+    if (!hex.length) return nil;
+    NSMutableData *data = [NSMutableData dataWithCapacity:hex.length / 2];
+    uint8_t pair[2];
+    NSUInteger count = 0;
+    for (NSUInteger i = 0; i < hex.length; i++) {
+        unichar c = [hex characterAtIndex:i];
+        int value = -1;
+        if (c >= '0' && c <= '9') value = c - '0';
+        else if (c >= 'a' && c <= 'f') value = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') value = c - 'A' + 10;
+        else continue;
+        pair[count++] = (uint8_t)value;
+        if (count == 2) {
+            uint8_t byte = (uint8_t)((pair[0] << 4) | pair[1]);
+            [data appendBytes:&byte length:1];
+            count = 0;
+        }
+    }
+    return count == 0 && data.length ? data : nil;
+}
+
+// QQ QRC 密文 -> XML/QRC 文本
+static NSString *LyricsQRCContentFromEncryptedHex(NSString *hex) {
+    NSData *encrypted = LyricsDataFromHexString(hex);
+    if (!encrypted.length || encrypted.length % 8 != 0) return nil;
+    static const uint8_t key[24] = {
+        '!', '@', '#', ')', '(', '*', '$', '%',
+        '1', '2', '3', 'Z', 'X', 'C', '!', '@',
+        '!', '@', '#', ')', '(', 'N', 'H', 'L',
+    };
+    uint8_t schedule[3][16][6];
+    LyricsQDESTripleKeySetup(key, schedule, YES);
+    NSMutableData *decrypted = [NSMutableData dataWithLength:encrypted.length];
+    const uint8_t *src = encrypted.bytes;
+    uint8_t *dst = decrypted.mutableBytes;
+    for (NSUInteger i = 0; i + 8 <= encrypted.length; i += 8) {
+        LyricsQDESTripleCrypt(src + i, dst + i, schedule);
+    }
+    if (decrypted.length <= 2) return nil;
+    NSData *body = [decrypted subdataWithRange:NSMakeRange(2, decrypted.length - 2)];
+    NSData *inflated = [body decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    if (!inflated.length) return nil;
+    return [[NSString alloc] initWithData:inflated encoding:NSUTF8StringEncoding];
+}
+
+// 酷狗 KRC 的 base64 内容 -> 文本（跳过 krc1 头 + 16 字节循环异或 + 原始 deflate）
+static NSString *LyricsKRCContentFromData(NSData *data) {
+    if (data.length < 6) return nil;
+    const uint8_t *bytes = data.bytes;
+    if (!(bytes[0] == 'k' && bytes[1] == 'r' && bytes[2] == 'c' && bytes[3] == '1')) return nil;
+    static const uint8_t key[16] = {
+        64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+    };
+    NSMutableData *decrypted = [NSMutableData dataWithLength:data.length - 4];
+    uint8_t *dst = decrypted.mutableBytes;
+    for (NSUInteger i = 4; i < data.length; i++) dst[i - 4] = (uint8_t)(bytes[i] ^ key[(i - 4) & 15]);
+    if (decrypted.length <= 2) return nil;
+    NSData *body = [decrypted subdataWithRange:NSMakeRange(2, decrypted.length - 2)];
+    NSData *inflated = [body decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    if (!inflated.length) return nil;
+    return [[NSString alloc] initWithData:inflated encoding:NSUTF8StringEncoding];
 }
 
 // 规范化：小写并只保留字母/数字/汉字，用于标题与歌手比对
@@ -732,6 +1418,17 @@ static NSString *LyricsCleanTitle(NSString *title) {
     if (!title.length) return @"";
     NSString *text = title;
 
+    // B 站多 P 选集的标题常带 “001.” 这类分 P 序号，先去掉
+    static NSRegularExpression *partPrefix;
+    static dispatch_once_t partPrefixToken;
+    dispatch_once(&partPrefixToken, ^{
+        partPrefix = [NSRegularExpression regularExpressionWithPattern:@"^\\s*\\d{1,3}\\s*[.、．]\\s*"
+                                                                options:0 error:nil];
+    });
+    text = [partPrefix stringByReplacingMatchesInString:text options:0
+                                                  range:NSMakeRange(0, text.length)
+                                           withTemplate:@""];
+
     // 《歌名》优先：视频标题里的书名号通常就是歌名
     NSMutableArray<NSString *> *bookTitles = [NSMutableArray array];
     NSRange search = NSMakeRange(0, text.length);
@@ -752,7 +1449,8 @@ static NSString *LyricsCleanTitle(NSString *title) {
         static NSRegularExpression *bracketRegex;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
-            bracketRegex = [NSRegularExpression regularExpressionWithPattern:@"[【\\[（(][^】\\]）)]*[】\\]）)]"
+            // 【技术标签】、「歌词片段」、“引用”都去掉，只留下可能含歌手/歌名的正文
+            bracketRegex = [NSRegularExpression regularExpressionWithPattern:@"[【\\[（(「“][^】\\]）)」”]*[】\\]）)」”]"
                                                                      options:0 error:nil];
         });
         text = [bracketRegex stringByReplacingMatchesInString:text options:0
@@ -764,20 +1462,31 @@ static NSString *LyricsCleanTitle(NSString *title) {
     static NSRegularExpression *latinNoise;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        chineseNoise = @[@"官方", @"高清", @"超清", @"蓝光", @"完整版", @"无损", @"高音质", @"现场版",
-                         @"演唱会", @"字幕版", @"中文字幕", @"中英字幕", @"中英雙語", @"双语字幕", @"雙語字幕",
-                         @"动态歌词", @"動態歌詞", @"歌词版", @"歌詞版", @"修复版", @"重制版", @"珍藏版",
-                         @"mv版"];
+        chineseNoise = @[@"官方", @"高清", @"超清", @"蓝光", @"完整版", @"无损", @"高音质", @"音质",
+                         @"现场版", @"現場版", @"演唱会", @"字幕版", @"中文字幕", @"中英字幕",
+                         @"中英雙語", @"双语字幕", @"雙語字幕",
+                         @"动态歌词", @"動態歌詞", @"歌词版", @"歌詞版", @"歌词", @"歌詞", @"字幕",
+                         @"修复版", @"修复", @"修復", @"重制版", @"重制", @"重製", @"复刻", @"複刻",
+                         @"母带", @"母帶", @"珍藏版", @"mv版", @"哔哩哔哩"];
         // 用 ASCII 边界匹配英文噪声词，避免误伤 "Song About HD" 这类正常单词
         latinNoise = [NSRegularExpression regularExpressionWithPattern:
-            @"(?i)(?<![a-z0-9])(4k|8k|1080p|720p|2160p|60fps|hdr|uhd|hd|mv|pv|op|ed|lyrics?|lrc|official|"
-             "remaster(?:ed)?|visuali[sz]er|hi[ -]?res|flac)(?![a-z0-9])"
+            @"(?i)(?<![a-z0-9])(4k|8k|1080p|720p|2160p|60fps|hdr|uhd|hd|mv|pv|op|ed|lyrics?video|"
+             "lyrics?|lrc|official|remaster(?:ed)?|visuali[sz]er|hi[ -]?res|flac|bilibili)(?![a-z0-9])"
                                                           options:0 error:nil];
     });
     for (NSString *token in chineseNoise) {
         text = [text stringByReplacingOccurrencesOfString:token withString:@" "];
     }
     text = [latinNoise stringByReplacingMatchesInString:text options:0
+                                                  range:NSMakeRange(0, text.length)
+                                           withTemplate:@" "];
+    // “1:1复刻”这类技术描述里的时间/比例数字也去掉
+    static NSRegularExpression *ratioNoise;
+    static dispatch_once_t ratioToken;
+    dispatch_once(&ratioToken, ^{
+        ratioNoise = [NSRegularExpression regularExpressionWithPattern:@"\\d+\\s*[:：]\\s*\\d+" options:0 error:nil];
+    });
+    text = [ratioNoise stringByReplacingMatchesInString:text options:0
                                                   range:NSMakeRange(0, text.length)
                                            withTemplate:@" "];
 
@@ -803,7 +1512,8 @@ static NSArray<NSString *> *LyricsTitleVariants(NSString *title) {
     };
     add(title);
     add(LyricsCleanTitle(title));
-    for (NSString *separator in @[@" - ", @" – ", @" — ", @"－", @" | ", @"｜", @" / ", @"／"]) {
+    for (NSString *separator in @[@" - ", @" – ", @" — ", @"－", @"-", @"–", @"—",
+                                  @" | ", @"｜", @" / ", @"／"]) {
         NSRange range = [(title ?: @"") rangeOfString:separator];
         if (range.location == NSNotFound) continue;
         NSString *left = [title substringToIndex:range.location];
@@ -913,7 +1623,78 @@ static double LyricsTitleSimilarity(NSString *candidate, NSString *wanted) {
     return 0;
 }
 
+// 歌词库条目的标题比视频标题长、且完整包含了它时，通常只是带了版本后缀
+// （Live、伴奏版、Remix 等）；这种方向仍然可信，反向的“长视频标题里碰巧
+// 出现一个短歌名”才需要歌手佐证
+static BOOL LyricsCandidateExtendsWanted(NSString *candidateTitle, NSArray<NSString *> *wantedTitles) {
+    NSString *candidate = LyricsNormalized(candidateTitle);
+    if (candidate.length < 3) return NO;
+    for (NSString *wanted in wantedTitles) {
+        NSString *title = LyricsNormalized(wanted);
+        if (title.length >= 2 && candidate.length > title.length && [candidate containsString:title]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 // 标题必须匹配；歌手和时长只做加减分，时长差得离谱直接否决
+// 音乐类 App：这些来源的媒体基本可以确定是歌曲
+static BOOL LyricsBundleLooksLikeMusicApp(NSString *bundleID) {
+    if (!bundleID.length) return NO;
+    NSString *lower = bundleID.lowercaseString;
+    for (NSString *needle in @[@"music", @"spotify", @"kugou", @"kuwo", @"netease"]) {
+        if ([lower containsString:needle]) return YES;
+    }
+    return NO;
+}
+
+// 标题里的音乐线索。只用来决定“要不要查歌词”：误判最多多一次查询，
+// 不会显示错歌词（还有歌手/标题匹配兜底）
+static BOOL LyricsTitleLooksLikeMusic(NSString *title) {
+    if (!title.length) return NO;
+    if ([title containsString:@"《"] && [title containsString:@"》"]) return YES;
+    if ([title containsString:@"「"] && [title containsString:@"」"]) return YES;
+    static NSArray<NSString *> *tokens;
+    static NSRegularExpression *latinTokens;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 实际音乐视频标题里高频出现的词：动态歌词、无损/高音质、修复重制、MV、
+        // Live/翻唱、音乐可视化，以及音乐平台名
+        tokens = @[@"歌词", @"歌詞", @"演唱会", @"演唱會", @"现场版", @"現場版", @"翻唱", @"伴奏",
+                   @"纯音乐", @"純音樂", @"演奏", @"原唱", @"无损", @"無損", @"高音质", @"高音質",
+                   @"纯享", @"純享", @"试听", @"試聽", @"音源", @"音乐可视化", @"音樂可視化",
+                   @"母带", @"母帶", @"新歌", @"网易云", @"網易雲", @"酷狗", @"酷我",
+                   @"qq音乐", @"qq音樂"];
+        // YouTube 系的标准写法：Official Video / Lyrics Video / Official Audio / Visualiser / Live Session
+        latinTokens = [NSRegularExpression regularExpressionWithPattern:
+            @"(?i)(?<![a-z0-9])(mv|live|cover|lyrics?|lrc|music video|official video|official audio|"
+             "visuali[sz]er|spotify|soundcloud|bandcamp|hi[ -]?res|flac|lossless|instrumental|"
+             "remix|ost)(?![a-z0-9])"
+                                                         options:0 error:nil];
+    });
+    NSString *lower = title.lowercaseString;
+    for (NSString *token in tokens) {
+        if ([lower containsString:token]) return YES;
+    }
+    if ([latinTokens firstMatchInString:title options:0 range:NSMakeRange(0, title.length)]) return YES;
+
+    // “歌手 - 歌名”“歌手-歌名”是最主流的写法（B 站搬运/修复视频和 YouTube 官方视频都这样起名）。
+    // 普通视频偶尔也会命中，只是多查一次歌词，是否显示仍由歌手/标题匹配决定
+    for (NSString *separator in @[@" - ", @" – ", @" — ", @"－", @"-", @"–", @"—"]) {
+        NSRange range = [title rangeOfString:separator];
+        if (range.location == NSNotFound) continue;
+        NSString *left = [title substringToIndex:range.location];
+        NSString *right = [title substringFromIndex:NSMaxRange(range)];
+        left = LyricsTrimSeparators(left);
+        right = LyricsTrimSeparators(right);
+        if (left.length >= 1 && left.length <= 24 && right.length >= 1 && right.length <= 24) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static double LyricsMatchScore(NSString *candidateTitle, NSString *candidateArtist,
                                double candidateDuration,
                                NSArray<NSString *> *wantedTitles, NSString *wantedArtist,
@@ -923,14 +1704,33 @@ static double LyricsMatchScore(NSString *candidateTitle, NSString *candidateArti
         if (wanted.length) titleScore = MAX(titleScore, LyricsTitleSimilarity(candidateTitle, wanted));
     }
     if (titleScore < 0.7) return 0;
-    double score = titleScore;
 
     NSString *wantArtist = LyricsNormalized(wantedArtist);
     NSString *candArtist = LyricsNormalized(candidateArtist);
+    double artistBonus = 0;
     if (wantArtist.length && candArtist.length) {
-        if ([wantArtist isEqualToString:candArtist]) score += 0.2;
-        else if ([wantArtist containsString:candArtist] || [candArtist containsString:wantArtist]) score += 0.1;
+        if ([wantArtist isEqualToString:candArtist]) artistBonus = 0.2;
+        else if ([wantArtist containsString:candArtist] || [candArtist containsString:wantArtist]) artistBonus = 0.1;
     }
+    // 视频标题只是部分包含歌名（覆盖率不到 80%）时必须有歌手佐证：
+    // 要么系统上报的歌手对得上，要么视频标题里明确提到了歌词库条目的歌手。
+    // 普通视频标题里碰巧出现一个短歌名，再叠加“时长接近”的加分，
+    // 就会把非音乐视频错配成某首歌；宁可没有歌词，也不显示错的
+    BOOL artistInTitle = NO;
+    if (candArtist.length >= 2) {
+        for (NSString *wanted in wantedTitles) {
+            if ([LyricsNormalized(wanted) containsString:candArtist]) {
+                artistInTitle = YES;
+                break;
+            }
+        }
+    }
+    if (titleScore < 0.9 && artistBonus <= 0 && !artistInTitle &&
+        !LyricsCandidateExtendsWanted(candidateTitle, wantedTitles)) {
+        return 0;
+    }
+
+    double score = titleScore + artistBonus;
     if (wantedDuration > 0 && candidateDuration > 0) {
         double diff = fabs(wantedDuration - candidateDuration);
         if (diff <= 3) score += 0.3;
@@ -1130,6 +1930,8 @@ static double LyricsWidthAtTime(NSArray<NSNumber *> *times, NSArray<NSNumber *> 
 @property (nonatomic, assign) double nextTime;
 // 加载中/无歌词时的占位文案（只用于面板）
 @property (nonatomic, copy) NSString *emptyText;
+// 控制条没有媒体时的占位文案；为空时仍显示默认的 ♪
+@property (nonatomic, copy) NSString *placeholderText;
 @property (nonatomic, copy) void (^onSeekToTime)(double time);
 - (void)beginScrubbingAtRatio:(double)ratio;
 - (void)updateScrubbingToRatio:(double)ratio;
@@ -1236,6 +2038,12 @@ static BOOL LyricsStringsEqual(NSString *a, NSString *b) {
 - (void)setEmptyText:(NSString *)text {
     if (LyricsStringsEqual(_emptyText, text)) return;
     _emptyText = [text copy];
+    self.needsDisplay = YES;
+}
+
+- (void)setPlaceholderText:(NSString *)text {
+    if (LyricsStringsEqual(_placeholderText, text)) return;
+    _placeholderText = [text copy];
     self.needsDisplay = YES;
 }
 
@@ -1413,11 +2221,12 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
             return;
         }
         if (drawsText) {
-            // 控制条在前奏时保留音符占位
-            NSString *placeholder = @"♪";
+            // 控制条空闲时显示提示文案，前奏/无歌词时保留音符占位
+            BOOL idle = self.placeholderText.length > 0;
+            NSString *placeholder = idle ? self.placeholderText : @"♪";
             NSDictionary *attributes = @{
-                NSFontAttributeName: [NSFont systemFontOfSize:16 weight:NSFontWeightMedium],
-                NSForegroundColorAttributeName: [NSColor tertiaryLabelColor],
+                NSFontAttributeName: [NSFont systemFontOfSize:idle ? 13.0 : 16.0 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName: idle ? [NSColor secondaryLabelColor] : [NSColor tertiaryLabelColor],
             };
             NSSize size = [placeholder sizeWithAttributes:attributes];
             [placeholder drawAtPoint:NSMakePoint((width - size.width) / 2, (height - size.height) / 2)
@@ -1712,13 +2521,14 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) NSUInteger artworkDecodeGeneration;
 @property (nonatomic, assign) NSTimeInterval lastArtworkAttemptAt;
 @property (nonatomic, copy) NSString *titleText;
+// 网页多 P / 合集里当前播放的分集标题：系统标题是整个合集时，歌词要用它来匹配
+@property (nonatomic, copy) NSString *pagePartTitle;
 @property (nonatomic, strong) dispatch_queue_t artworkQueue;
 @property (nonatomic, strong) NSTimer *timer;
 // 已经排进 runloop 的轮询间隔：间隔没变时不重建定时器
 @property (nonatomic, assign) NSTimeInterval scheduledPollInterval;
 @property (nonatomic, strong) NSMenuItem *browserOnlyItem;
 @property (nonatomic, strong) NSMenuItem *pageSyncItem;
-@property (nonatomic, strong) NSMenuItem *showBarItem;
 @property (nonatomic, strong) NSMenu *speedPresetMenu;
 @property (nonatomic, assign) BOOL presented;
 // 触控栏此刻是否真的在屏幕上：presented 只表示本应用挂载过，
@@ -1726,9 +2536,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) BOOL barVisible;
 // 显示器是否休眠：此时触控栏和状态栏都不可见，轮询只保留很低频的兜底
 @property (nonatomic, assign) BOOL screenAsleep;
-// 关闭箱只把控制条最小化到 Control Strip 图标，不影响 Show Control Bar 主开关
+// 关闭箱只把控制条最小化到 Control Strip 图标；有媒体或点图标时恢复
 @property (nonatomic, assign) BOOL userCollapsed;
-@property (nonatomic, assign) BOOL pendingBarPresent;
 @property (nonatomic, assign) BOOL dismissingBarInternally;
 @property (nonatomic, assign) NSTimeInterval lastPresentAt;
 @property (nonatomic, assign) NSInteger missCount;
@@ -1844,6 +2653,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 // 音乐 App 的位置校准：只在歌词界面可见且播放中时低频查询
 @property (nonatomic, strong) NSMutableSet<NSString *> *musicClockUnavailableApps;
 @property (nonatomic, assign) NSTimeInterval lastMusicClockAt;
+// 连续几次校准都贴合已有偏差：稳定后把 Music/Spotify 的查询间隔放宽
+@property (nonatomic, assign) NSInteger musicClockStableSamples;
 @property (nonatomic, assign) BOOL musicClockInFlight;
 @property (nonatomic, strong) dispatch_queue_t musicClockQueue;
 @end
@@ -2262,6 +3073,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 主定时器由 poll 按当前状态自行重排；歌词定时器只在需要时创建（见 refreshFastTimer）
     // 若应用是在熄屏状态下被拉起（登录项等），先按真实状态进入休眠，等唤醒信号再恢复
     self.screenAsleep = DisplayIsAsleep();
+    // 空闲条先按“无媒体”置灰控件，等第一次 Now Playing 结果再更新
+    [self refreshControlAvailability];
+    // 控制条始终常驻：启动时先挂上空闲条，有媒体后再换成完整控件；
+    // 用户可以用控制条上的关闭箱把它最小化到右侧图标
+    if (!self.screenAsleep && (![self browserOnly] || [self browserIsFrontmost])) {
+        [self presentBar];
+    }
     [self poll];
 }
 
@@ -2274,9 +3092,6 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
     NSMenu *menu = [[NSMenu alloc] init];
     menu.delegate = self;
-    self.showBarItem = [menu addItemWithTitle:@"Show Control Bar on Touch Bar" action:@selector(toggleBarEnabled:) keyEquivalent:@""];
-    self.showBarItem.target = self;
-    self.showBarItem.toolTip = @"Checked: the control bar and the Control Strip icon appear on the Touch Bar. Unchecked: both are removed.";
     self.browserOnlyItem = [menu addItemWithTitle:@"Only When Browser Is Frontmost" action:@selector(toggleBrowserOnly:) keyEquivalent:@""];
     self.browserOnlyItem.target = self;
     self.browserOnlyItem.state = [self browserOnly] ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2384,7 +3199,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     item.view = button;
     self.controlStripItem = item;
     ((void (*)(id, SEL, NSTouchBarItem *))objc_msgSend)([NSTouchBarItem class], addSelector, item);
-    // Show Control Bar 勾选期间图标常驻，与控制条是否展开无关
+    // 图标常驻，与控制条是否展开、是否有媒体无关
     [self syncControlStripPresence];
     // 控制条显示时提供一个“×”，点它只做最小化
     ShowSystemModalCloseBox(YES);
@@ -2397,15 +3212,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self forceRefresh];
 }
 
-- (BOOL)barEnabled {
-    // 默认开启；取消勾选后连下次启动也不再往触控栏放东西
-    return ![[NSUserDefaults standardUserDefaults] boolForKey:@"BarDisabled"];
-}
-
 - (void)refreshMenuStates {
-    // 勾选表示“允许占用触控栏”，不是“此刻是否展开”：
-    // 关闭箱最小化后仍然保持勾选，右侧图标也继续常驻
-    self.showBarItem.state = [self barEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
     self.lyricsBarMenuItem.state = [self lyricsBarEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
     self.lyricsSimplifyItem.state = [self lyricsSimplifyEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
 
@@ -2430,33 +3237,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
-    // 菜单打开时系统不会切换触控栏，等菜单收起后再展开
-    if (menu != self.statusMenu || !self.pendingBarPresent) return;
-    self.pendingBarPresent = NO;
-    if (![self barEnabled]) return;
-    self.userCollapsed = NO;
-    Log(@"menu closed; presenting pending bar");
+    // 菜单打开时系统不会切换触控栏，收起后补一次轮询让控制条回到正确状态
+    if (menu != self.statusMenu) return;
     [self poll];
-}
-
-- (void)toggleBarEnabled:(id)sender {
-    BOOL enabled = ![self barEnabled];
-    [[NSUserDefaults standardUserDefaults] setBool:!enabled forKey:@"BarDisabled"];
-    self.userCollapsed = NO;
-
-    if (enabled) {
-        // 图标先恢复常驻；控制条等菜单关闭后由 poll 展开，避免菜单抢占触控栏
-        self.pendingBarPresent = YES;
-        [self syncControlStripPresence];
-    } else {
-        self.pendingBarPresent = NO;
-        [self dismissBar];
-        [self syncControlStripPresence];
-    }
-
-    // 立即刷新，防止菜单还开着时显示旧勾选
-    [self refreshMenuStates];
-    Log(@"bar %@", enabled ? @"enabled" : @"disabled");
 }
 
 - (void)statusItemClicked:(NSStatusBarButton *)sender {
@@ -2883,14 +3666,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)forceRefresh {
     // 点 Control Strip 图标说明显示器已经点亮
     [self resumeAfterDisplayWake];
-    if (![self barEnabled]) {
-        [self poll];
-        return;
-    }
-    // 点 Control Strip 图标 = 从最小化恢复；已经展开时只刷新数据，避免闪一下
+    // 点 Control Strip 图标 = 从最小化恢复；没有媒体时也展开空闲控制条。
+    // 已经展开时只刷新数据，避免闪一下
     self.userCollapsed = NO;
     BOOL visible = [[self.bar valueForKey:@"visible"] boolValue];
-    if (self.hasMedia && (!self.presented || !visible)) {
+    if (!self.presented || !visible) {
         [self dismissBar];
         [self presentBar];
     }
@@ -3049,14 +3829,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)syncControlStripPresence {
-    // Show Control Bar 勾选期间图标常驻，与控制条是否展开、是否有媒体无关
-    BOOL show = [self barEnabled];
-    SetControlStripPresence(kControlStripItem, show);
-    Log(@"control strip icon %@", show ? @"shown" : @"hidden");
+    // 控制条常驻，图标也跟着常驻：最小化后靠它恢复，与是否有媒体无关
+    SetControlStripPresence(kControlStripItem, YES);
 }
 
 - (void)presentBar {
-    if (![self barEnabled]) return;
     SEL selector = NSSelectorFromString(@"presentSystemModalTouchBar:placement:systemTrayItemIdentifier:");
     if (![NSTouchBar respondsToSelector:selector]) return;
     // 歌词栏是否参与在这期间可能已经变化，挂载前先同步一次
@@ -3094,10 +3871,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (self.presented) Log(@"bar dismissed by app");
     self.presented = NO;
     self.dismissingBarInternally = NO;
+    // 系统收起模态条时可能顺带移除图标，重新声明一次保证最小化入口还在
+    [self syncControlStripPresence];
     [self refreshFastTimer];
 }
 
-// 用户点系统关闭箱（或按 Esc）只做“最小化”：控制条隐藏，主开关和右侧图标保持不变
+// 用户点系统关闭箱（或按 Esc）只做“最小化”：控制条隐藏，右侧图标保持不变
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (object == self.bar && [keyPath isEqualToString:@"visible"]) {
         BOOL visible = [change[NSKeyValueChangeNewKey] boolValue];
@@ -3124,13 +3903,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             // 系统重新显示控制条时顺手恢复关闭箱，不额外轮询
             ShowSystemModalCloseBox(YES);
         }
-        if (!visible && self.presented && !self.dismissingBarInternally && self.hasMedia &&
+        if (!visible && self.presented && !self.dismissingBarInternally &&
             [NSApp isActive] && now - self.lastPresentAt > 1.0) {
             // 只有本应用在前台时才可能是用户点了关闭箱；
             // 切到别的应用、按 Fn、锁屏等导致的隐藏不算
             self.presented = NO;
             self.userCollapsed = YES;
-            // 主开关仍是勾选状态，图标常驻；点图标即可恢复
+            // 图标常驻；空闲或有媒体时点图标都能恢复
             [self syncControlStripPresence];
             [self refreshFastTimer];
             Log(@"bar minimized by user");
@@ -3173,6 +3952,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 刚激活的应用肯定在运行：补进缓存，下一次判断不必全量扫描
     if (bundleID.length) [self.runningBundleIDs addObject:bundleID];
     if (!BrowserInfo(bundleID)) return;
+    // browserOnly 模式下控制条会随浏览器失焦收起，回到浏览器时尽快重新挂上
+    if ([self browserOnly]) [self poll];
     if ([bundleID isEqualToString:self.activeBrowserBundleID]) return;
     self.activeBrowserBundleID = bundleID;
     self.lastPageSyncAt = 0;
@@ -3270,7 +4051,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             }
         }
         BOOL changed = !self.nowPlayingSourceKnown ||
-                       ![self.nowPlayingSourceBrowserBundleID isEqualToString:browser];
+                       !LyricsStringsEqual(self.nowPlayingSourceBrowserBundleID, browser);
         self.nowPlayingSourceMissCount = 0;
         self.nowPlayingSourceKnown = YES;
         self.nowPlayingSourceBrowserBundleID = browser;
@@ -3378,7 +4159,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self requestNowPlayingInfo];
 
     // 来源变化很少：有通知时应用变更会立刻触发查询，这里只做很慢的兜底
-    NSTimeInterval sourceInterval = self.notificationsActive ? 60.0 : (self.hasMedia ? 5.0 : 10.0);
+    NSTimeInterval sourceInterval = self.notificationsActive ? 300.0 : (self.hasMedia ? 5.0 : 10.0);
     if (self.sourceQueryRequested || now - self.lastSourceQueryAt >= sourceInterval) {
         self.sourceQueryRequested = NO;
         self.lastSourceQueryAt = now;
@@ -3477,10 +4258,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 暂停时进度和歌词都不动，没必要继续 2 Hz 轮询
     if (self.popover.isShown) return self.playing ? 0.5 : 1.5;
     if (!self.hasMedia) {
-        // 媒体刚消失：快速确认几次，尽快撤下控制条
+        // 媒体刚消失：快速确认几次，尽快把控制条切换成空闲外观
         if (self.missCount > 0 && self.missCount < 3) return 2.0;
-        // 真正空闲：新媒体出现时有系统通知负责唤醒，轮询只做兜底
-        return self.notificationsActive ? 10.0 : 5.0;
+        // 真正空闲：新媒体出现时有系统通知负责唤醒，兜底轮询放宽到 30 秒
+        return self.notificationsActive ? 30.0 : 5.0;
     }
     if (self.presented && self.barVisible) return self.playing ? 2.0 : 4.0;
     // 控制条不在屏幕上（被系统隐藏或用户最小化）：没有界面在等刷新，放慢
@@ -3602,12 +4383,16 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 [self updatePopover];
             }
         }
-        // 偶发一次拿不到媒体信息不撤下，连续 3 次才认为播放结束
+        // 偶发一次拿不到媒体信息不切换，连续 3 次才认为播放结束；
+        // 控制条不撤下，改为空闲外观（按钮置灰、歌词位提示 No media playing），
+        // 用户用关闭箱最小化过则只保留右侧图标
         if (self.missCount >= 3) {
-            [self dismissBar];
-            // 播放结束后清掉最小化状态，下一个视频还能自动展开
-            if (self.userCollapsed) Log(@"minimized state reset (media ended)");
-            self.userCollapsed = NO;
+            if (!browserAllows || self.userCollapsed) {
+                [self dismissBar];
+            } else if (!self.presented) {
+                [self presentBar];
+                Log(@"idle bar presented");
+            }
         }
         self.pageSyncInterval = 2.0;
         [self refreshFastTimer];
@@ -3620,10 +4405,17 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     self.missCount = 0;
 
-    if (![self barEnabled]) {
-        // 主开关关闭：触控栏保持干净，但面板数据继续更新
-        [self dismissBar];
-    } else if (!self.presented && !self.userCollapsed) {
+    // 新视频开始：重置最小化状态，控制条自动展开（关闭箱只影响当前视频）
+    if (!wasHasMedia) {
+        if (self.userCollapsed) Log(@"minimized state reset (media started)");
+        self.userCollapsed = NO;
+        // 控制条可能在应用失焦时被关闭箱收起（当时 KVO 没记成最小化）：
+        // 按真实可见性纠正一次，保证新视频开始时控制条重新出现
+        if (self.presented && ![[self.bar valueForKey:@"visible"] boolValue]) {
+            [self dismissBar];
+        }
+    }
+    if (!self.presented && !self.userCollapsed) {
         [self presentBar];
         Log(@"bar presented");
     }
@@ -3747,12 +4539,19 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         // 新视频的页面时钟还没重新校准，先清掉旧偏差
         self.externalClockOffset = 0;
         self.lastExternalClockCalibrationAt = 0;
+        self.musicClockStableSamples = 0;
     }
     if (title.length) {
         BOOL titleChanged = ![title isEqualToString:self.titleText];
         // 换曲时歌手可能为空（网页视频常见），不要让上一首的歌手残留在键里
-        if (titleChanged) self.artistText = artist.length ? artist : nil;
-        else if (artist.length) self.artistText = artist;
+        if (titleChanged) {
+            self.artistText = artist.length ? artist : nil;
+            // 系统标题换了视频：上一页的分集标题立即作废，等页面脚本回传新的
+            if (self.pagePartTitle) Log(@"page part title cleared (new media)");
+            self.pagePartTitle = nil;
+        } else if (artist.length) {
+            self.artistText = artist;
+        }
         self.titleText = title;
     }
     [self lyricsTrackDidChangeIfNeeded];
@@ -3961,7 +4760,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 最左边留弹性空隙：系统关闭箱显隐只改变这段空白，
     // 后面的按钮、歌词、倍速整组钉在右侧，不会移动，也不需要重新挂载。
     [identifiers addObject:NSTouchBarItemIdentifierFlexibleSpace];
-    if ([self lyricsBarEnabled] && self.hasMedia) {
+    // 歌词位常驻（空闲时显示 No media playing），有无媒体都保持同一套控件，
+    // 换视频时不需要重新挂载控制条
+    if ([self lyricsBarEnabled]) {
         [identifiers addObjectsFromArray:@[
             kPrevItem, NSTouchBarItemIdentifierFixedSpaceSmall,
             kBackItem, NSTouchBarItemIdentifierFixedSpaceSmall,
@@ -3973,7 +4774,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [identifiers addObject:kSpeedItem];
         return identifiers;
     }
-    // 关闭歌词或没有媒体时按钮和倍速同样整组靠右
+    // 关闭歌词时按钮和倍速整组靠右
     for (NSString *identifier in @[ kPrevItem, kBackItem, kPlayItem, kForwardItem, kNextItem ]) {
         [identifiers addObject:identifier];
         [identifiers addObject:NSTouchBarItemIdentifierFixedSpaceSmall];
@@ -4007,8 +4808,34 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     return MAX(position, 0);
 }
 
+// 匹配歌词用的标题：网页多 P / 合集用当前分集标题，其余情况就是系统标题
+- (NSString *)lyricsTitle {
+    if (self.pagePartTitle.length) return self.pagePartTitle;
+    return self.titleText;
+}
+
+// 页面脚本回传当前分集标题：变化时重新判断是否要查歌词
+- (void)applyPagePartTitle:(NSString *)title {
+    NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) trimmed = nil;
+    if (LyricsStringsEqual(self.pagePartTitle, trimmed)) return;
+    self.pagePartTitle = trimmed;
+    Log(@"page part title: %@", trimmed ?: @"(none)");
+    [self lyricsTrackDidChangeIfNeeded];
+}
+
+// 只有像音乐的媒体才自动查歌词：普通视频的标题拿去做歌曲匹配没有意义。
+// 音乐 App、带歌手信息的媒体，以及标题带明确音乐标记的视频都算音乐；
+// 手动 Search Lyrics… 不经过这个判断，随时可以强制查。
+- (BOOL)currentMediaLooksLikeMusic {
+    if (!self.hasMedia) return NO;
+    if (LyricsBundleLooksLikeMusicApp(self.nowPlayingSourceAppBundleID)) return YES;
+    if (self.artistText.length) return YES;
+    return LyricsTitleLooksLikeMusic([self lyricsTitle]);
+}
+
 - (void)lyricsTrackDidChangeIfNeeded {
-    NSString *title = self.titleText;
+    NSString *title = [self lyricsTitle];
     NSString *artist = self.artistText;
     // 每轮 poll 都会走到这里：标题/歌手没变时直接返回，不重复拼 key（含 trim + lowercase）
     if (!title.length && !self.lyricsTrackKey.length) return;
@@ -4025,6 +4852,19 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.lyricsTrackKey = key;
     self.lyricsOffsetDirty = YES;
     self.lyricsGeneration += 1;
+
+    // 普通视频不自动查歌词：清掉上一首的歌词，歌词位回到占位状态
+    if (![self currentMediaLooksLikeMusic]) {
+        BOOL hadLines = self.lyricsLines.count > 0;
+        self.lyricsLines = nil;
+        self.lyricsLoading = NO;
+        if (hadLines) [self syncBarIdentifiersRePresenting:YES];
+        [self updateLyricsDisplay];
+        [self refreshFastTimer];
+        Log(@"lyrics: skip \"%@\" (not music)", title ?: @"");
+        return;
+    }
+
     NSUInteger generation = self.lyricsGeneration;
 
     BOOL hadLines = self.lyricsLines.count > 0;
@@ -4045,7 +4885,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
     if (!key.length || cached.count) return;
     if (recentlyFailed) {
-        Log(@"lyrics: skip \"%@\" (recently tried, no match)", self.titleText ?: @"");
+        Log(@"lyrics: skip \"%@\" (recently tried, no match)", title ?: @"");
         return;
     }
     // 稍等再查：切换视频时标题往往会连续变化，等它稳定后只发一次请求
@@ -4076,7 +4916,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.lyricsLoading = NO;
     BOOL hadLines = self.lyricsLines.count > 0;
     self.lyricsLines = lines;
-    Log(@"lyrics: matched \"%@\" via %@ (%lu lines)", self.titleText ?: @"", source ?: @"?",
+    Log(@"lyrics: matched \"%@\" via %@ (%lu lines)", [self lyricsTitle] ?: @"", source ?: @"?",
         (unsigned long)lines.count);
     if (!hadLines) [self syncBarIdentifiersRePresenting:YES];
     [self updateLyricsDisplay];
@@ -4192,7 +5032,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 // 手动搜索：预填当前曲目，允许改成任意搜索词；留空恢复默认查询
 - (void)searchLyricsManually:(id)sender {
-    if (!self.lyricsTrackKey.length || !self.titleText.length) {
+    NSString *currentTitle = [self lyricsTitle] ?: @"";
+    if (!self.lyricsTrackKey.length || !currentTitle.length) {
         NSBeep();
         return;
     }
@@ -4207,8 +5048,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     } else {
         NSString *artist = self.artistText ?: @"";
         field.stringValue = artist.length
-            ? [NSString stringWithFormat:@"%@ %@", artist, self.titleText]
-            : (self.titleText ?: @"");
+            ? [NSString stringWithFormat:@"%@ %@", artist, currentTitle]
+            : currentTitle;
     }
     alert.accessoryView = field;
     [alert addButtonWithTitle:@"Search"];
@@ -4421,6 +5262,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [self invalidateLyricsTransition];
         return;
     }
+    // 没有媒体时歌词位只是提示文案，不接受拖动
+    self.lyricsBarView.placeholderText = self.hasMedia ? @"" : @"No media playing";
     // 面板已构建（含刚构建、尚未弹出）或控制条歌词位真的在屏幕上时，才有可见的歌词界面。
     // 两者都没有时直接退出：否则播放中仍会为每一句歌词安排换行定时器，白白唤醒
     BOOL popoverExists = self.popover != nil;
@@ -4472,34 +5315,91 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     if (index < 0) {
         // 前奏：还没有到第一句
+        NSInteger nextIndex = LyricsNextDisplayableIndex(lines, 0);
         self.popoverLyrics.previousTime = -1;
         self.popoverLyrics.currentTime = -1;
-        self.popoverLyrics.nextTime = lines.firstObject.time;
-        [self.popoverLyrics updateWithPrevious:nil next:lines.firstObject.text];
+        self.popoverLyrics.nextTime = nextIndex >= 0 ? lines[nextIndex].time : -1;
+        [self.popoverLyrics updateWithPrevious:nil
+                                          next:nextIndex >= 0 ? lines[nextIndex].text : nil];
         [self.popoverLyrics clearCurrentLine];
         if (barItemOnScreen) {
             [self.lyricsBarView updateWithPrevious:nil next:nil];
             [self.lyricsBarView clearCurrentLine];
         }
-        if (playing) {
-            [self scheduleLyricsTransitionTo:lines.firstObject.time
-                                       after:(lines.firstObject.time - lyricPosition) / rate];
+        NSInteger boundary = LyricsNextActiveIndex(lines, 0);
+        if (playing && boundary >= 0) {
+            [self scheduleLyricsTransitionTo:lines[boundary].time
+                                       after:(lines[boundary].time - lyricPosition) / rate];
         } else {
             [self invalidateLyricsTransition];
         }
         return;
     }
 
-    LyricsLine *current = lines[index];
-    double lineStart = current.time;
-    double lineEnd = index + 1 < (NSInteger)lines.count ? lines[index + 1].time : self.duration;
-    if (!(lineEnd > lineStart)) lineEnd = lineStart + 5.0;
-    NSString *previous = index > 0 ? lines[index - 1].text : nil;
-    NSString *next = index + 1 < (NSInteger)lines.count ? lines[index + 1].text : nil;
+    LyricsLine *boundaryLine = lines[index];
+    NSInteger currentIndex = -1;
+    if (!boundaryLine.disabled) {
+        // 空行是显式的间奏边界；有正文就是当前句
+        currentIndex = boundaryLine.text.length > 0 ? index : -1;
+    } else {
+        // 作词/作曲等制作信息：不显示，当前句仍停在上一条正文
+        currentIndex = LyricsCurrentIndexByWalkingBack(lines, index);
+    }
 
-    self.popoverLyrics.previousTime = index > 0 ? lines[index - 1].time : -1;
+    NSInteger previousIndex = currentIndex >= 0
+        ? LyricsPreviousDisplayableIndex(lines, currentIndex - 1)
+        : LyricsPreviousDisplayableIndex(lines, index - 1);
+    NSInteger nextIndex = currentIndex >= 0
+        ? LyricsNextDisplayableIndex(lines, currentIndex + 1)
+        : LyricsNextDisplayableIndex(lines, index + 1);
+
+    if (currentIndex < 0) {
+        // 间奏：清空当前句，保留上/下句作为上下文
+        self.popoverLyrics.previousTime = previousIndex >= 0 ? lines[previousIndex].time : -1;
+        self.popoverLyrics.currentTime = -1;
+        self.popoverLyrics.nextTime = nextIndex >= 0 ? lines[nextIndex].time : -1;
+        [self.popoverLyrics updateWithPrevious:previousIndex >= 0 ? lines[previousIndex].text : nil
+                                          next:nextIndex >= 0 ? lines[nextIndex].text : nil];
+        [self.popoverLyrics clearCurrentLine];
+        if (barItemOnScreen) {
+            [self.lyricsBarView updateWithPrevious:nil next:nil];
+            [self.lyricsBarView clearCurrentLine];
+        }
+        NSInteger boundary = LyricsNextActiveIndex(lines, index + 1);
+        if (playing && boundary >= 0) {
+            [self scheduleLyricsTransitionTo:lines[boundary].time
+                                       after:(lines[boundary].time - lyricPosition) / rate];
+        } else {
+            [self invalidateLyricsTransition];
+        }
+        return;
+    }
+
+    LyricsLine *current = lines[currentIndex];
+    double lineStart = current.time;
+    NSInteger nextActive = LyricsNextActiveIndex(lines, currentIndex + 1);
+    double nextBoundary = nextActive >= 0 ? lines[nextActive].time : 0;
+
+    // 行时长优先用歌词自带的 duration；没有就按字数估一个更短的值，
+    // 不再把「下一句开始」当成这一句的结尾，间奏时进度条不会继续爬
+    double lineEnd;
+    if (current.duration > 0.05) {
+        lineEnd = lineStart + current.duration;
+    } else if (current.wordTimes.count >= 2) {
+        double lastWord = current.wordTimes.lastObject.doubleValue;
+        lineEnd = lineStart + MAX(0.8, lastWord + 0.3);
+    } else {
+        lineEnd = lineStart + LyricsEstimatedLineDuration(current.text);
+    }
+    if (nextBoundary > lineStart + 0.05) lineEnd = MIN(lineEnd, nextBoundary);
+    if (!(lineEnd > lineStart + 0.05)) lineEnd = lineStart + 0.8;
+
+    NSString *previous = previousIndex >= 0 ? lines[previousIndex].text : nil;
+    NSString *next = nextIndex >= 0 ? lines[nextIndex].text : nil;
+
+    self.popoverLyrics.previousTime = previousIndex >= 0 ? lines[previousIndex].time : -1;
     self.popoverLyrics.currentTime = current.time;
-    self.popoverLyrics.nextTime = index + 1 < (NSInteger)lines.count ? lines[index + 1].time : -1;
+    self.popoverLyrics.nextTime = nextIndex >= 0 ? lines[nextIndex].time : -1;
     [self.popoverLyrics updateWithPrevious:previous next:next];
     [self.popoverLyrics displayLine:current lineEnd:lineEnd position:lyricPosition playing:playing rate:rate];
     if (barItemOnScreen) {
@@ -4507,9 +5407,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [self.lyricsBarView displayLine:current lineEnd:lineEnd position:lyricPosition playing:playing rate:rate];
     }
 
-    if (playing && index + 1 < (NSInteger)lines.count) {
-        [self scheduleLyricsTransitionTo:lines[index + 1].time
-                                   after:(lines[index + 1].time - lyricPosition) / rate];
+    if (playing && nextActive >= 0) {
+        [self scheduleLyricsTransitionTo:lines[nextActive].time
+                                   after:(lines[nextActive].time - lyricPosition) / rate];
     } else {
         [self invalidateLyricsTransition];
     }
@@ -4547,6 +5447,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self.barScrubEndTimer invalidate];
     self.barScrubEndTimer = nil;
     if (self.barScrubbing) return;
+    // 空闲控制条没有可跳转的媒体，拖动只当作误触
+    if (!self.hasMedia) return;
     self.barScrubbing = YES;
     // 歌词视图保留：拖动时由它画加粗的进度线和居中的「当前 / 总时长」
     [self.lyricsBarView beginScrubbingAtRatio:self.lyricsBarSlider.doubleValue];
@@ -4598,7 +5500,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 - (void)startLyricsFetchForGeneration:(NSUInteger)generation {
     if (generation != self.lyricsGeneration) return;
-    NSString *title = self.titleText ?: @"";
+    // 多 P / 合集要用当前分集标题（如 001.周杰伦-晴天），不能用整个合集名
+    NSString *title = [self lyricsTitle] ?: @"";
     if (!title.length) return;
     NSString *artist = self.artistText ?: @"";
     double duration = self.duration;
@@ -4617,10 +5520,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                         duration:duration
                         variants:variants
                         rawTitle:title
-                      generation:generation];
+                      generation:generation
+                  wordTimingOnly:NO];
 }
 
-// 按用户设定的顺序逐个源查找，命中即停
+// 按用户设定的顺序逐个源查找；第一个可用结果立即显示。
+// wordTimingOnly：当前已经有普通 LRC 在显示，这里只继续找带逐词时间的版本，
+// 找到才替换，找不到就保持原样，不打断正在看的歌词。
 - (void)runLyricsLookupAtIndex:(NSUInteger)index
                        sources:(NSArray<NSString *> *)sources
                          title:(NSString *)title
@@ -4628,23 +5534,62 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                       duration:(double)duration
                       variants:(NSArray<NSString *> *)variants
                       rawTitle:(NSString *)rawTitle
-                    generation:(NSUInteger)generation {
+                    generation:(NSUInteger)generation
+                wordTimingOnly:(BOOL)wordTimingOnly {
     if (generation != self.lyricsGeneration) return;
+    // LRCLIB 只有普通 LRC，不可能提供逐词时间：升级探测时跳过，省一次网络往返
+    if (wordTimingOnly) {
+        while (index < sources.count && [sources[index] isEqualToString:kLyricsSourceLRCLIB]) index += 1;
+    }
     if (index >= sources.count) {
-        if (self.lyricsTrackKey.length) {
-            if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
-            self.lyricsFailures[self.lyricsTrackKey] = @([NSDate timeIntervalSinceReferenceDate]);
+        if (!wordTimingOnly) {
+            if (self.lyricsTrackKey.length) {
+                if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
+                self.lyricsFailures[self.lyricsTrackKey] = @([NSDate timeIntervalSinceReferenceDate]);
+            }
+            self.lyricsLoading = NO;
+            [self updateLyricsDisplay];
+            Log(@"lyrics: no match for \"%@\"", [self lyricsTitle] ?: @"");
         }
-        self.lyricsLoading = NO;
-        [self updateLyricsDisplay];
-        Log(@"lyrics: no match for \"%@\"", self.titleText ?: @"");
         return;
     }
     NSString *source = sources[index];
     void (^completion)(NSArray<LyricsLine *> *, NSString *) = ^(NSArray<LyricsLine *> *lines, NSString *name) {
         if (generation != self.lyricsGeneration) return;
-        if (lines.count) {
+        BOOL usable = lines.count > 0 && LyricsLinesHaveDisplayableText(lines);
+        BOOL hasWordTiming = usable && LyricsLinesHaveWordTiming(lines);
+        if (wordTimingOnly) {
+            if (hasWordTiming) {
+                Log(@"lyrics: word-timed upgrade via %@ for \"%@\"", name, self.titleText ?: @"");
+                [self applyLyricsLines:lines source:name];
+            } else {
+                [self runLyricsLookupAtIndex:index + 1
+                                     sources:sources
+                                       title:title
+                                      artist:artist
+                                    duration:duration
+                                    variants:variants
+                                    rawTitle:rawTitle
+                                  generation:generation
+                              wordTimingOnly:YES];
+            }
+            return;
+        }
+        if (usable) {
             [self applyLyricsLines:lines source:name];
+            // 普通 LRC 先上屏；后面的源如果有逐词版本，在后台替换
+            if (!hasWordTiming && index + 1 < sources.count) {
+                Log(@"lyrics: %@ has no word timing, probing remaining sources", name);
+                [self runLyricsLookupAtIndex:index + 1
+                                     sources:sources
+                                       title:title
+                                      artist:artist
+                                    duration:duration
+                                    variants:variants
+                                    rawTitle:rawTitle
+                                  generation:generation
+                              wordTimingOnly:YES];
+            }
             return;
         }
         [self runLyricsLookupAtIndex:index + 1
@@ -4654,7 +5599,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                             duration:duration
                             variants:variants
                             rawTitle:rawTitle
-                          generation:generation];
+                          generation:generation
+                      wordTimingOnly:NO];
     };
     Log(@"lyrics: trying %@", LyricsSourceName(source));
     if ([source isEqualToString:kLyricsSourceLRCLIB]) {
@@ -4925,9 +5871,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             components.path = @"/api/song/lyric";
             components.queryItems = @[
                 [NSURLQueryItem queryItemWithName:@"id" value:bestID.stringValue],
-                [NSURLQueryItem queryItemWithName:@"lv" value:@"1"],
-                [NSURLQueryItem queryItemWithName:@"kv" value:@"1"],
+                [NSURLQueryItem queryItemWithName:@"lv" value:@"-1"],
+                [NSURLQueryItem queryItemWithName:@"kv" value:@"-1"],
                 [NSURLQueryItem queryItemWithName:@"tv" value:@"-1"],
+                [NSURLQueryItem queryItemWithName:@"rv" value:@"-1"],
+                [NSURLQueryItem queryItemWithName:@"yv" value:@"-1"],
             ];
             NSMutableURLRequest *lyricRequest = [NSMutableURLRequest requestWithURL:components.URL];
             lyricRequest.timeoutInterval = 12;
@@ -4936,17 +5884,38 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
            forHTTPHeaderField:@"User-Agent"];
             [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
                 (void)lyricStatus;
+                NSString *yrc = nil;
+                NSString *klyric = nil;
                 NSString *lrc = nil;
                 if ([lyricJSON isKindOfClass:[NSDictionary class]]) {
+                    id yrcDict = lyricJSON[@"yrc"];
+                    if ([yrcDict isKindOfClass:[NSDictionary class]] &&
+                        [yrcDict[@"lyric"] isKindOfClass:[NSString class]]) {
+                        yrc = yrcDict[@"lyric"];
+                    }
+                    id kDict = lyricJSON[@"klyric"];
+                    if ([kDict isKindOfClass:[NSDictionary class]] &&
+                        [kDict[@"lyric"] isKindOfClass:[NSString class]]) {
+                        klyric = kDict[@"lyric"];
+                    }
                     id lrcDict = lyricJSON[@"lrc"];
                     if ([lrcDict isKindOfClass:[NSDictionary class]] &&
                         [lrcDict[@"lyric"] isKindOfClass:[NSString class]]) {
                         lrc = lrcDict[@"lyric"];
                     }
                 }
-                NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
+                NSArray<LyricsLine *> *lines = ParseNetEaseYRC(yrc);
+                NSString *format = @"YRC";
+                if (!LyricsLinesHaveDisplayableText(lines)) {
+                    lines = ParseNetEaseKLYRIC(klyric);
+                    format = @"KLYRIC";
+                }
+                if (!LyricsLinesHaveDisplayableText(lines)) {
+                    lines = ParseSyncedLyrics(lrc);
+                    format = @"LRC";
+                }
                 if (lines.count) {
-                    Log(@"lyrics: NetEase hit \"%@\" (score %.2f)", bestName, bestScore);
+                    Log(@"lyrics: NetEase hit \"%@\" (score %.2f, %@)", bestName, bestScore, format);
                     finish(lines, @"NetEase");
                 } else {
                     next();
@@ -5012,6 +5981,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
             double bestScore = 0;
             NSString *bestMID = nil;
+            NSString *bestSongID = nil;
             NSString *bestName = nil;
             BOOL manual = [self manualLyricsQueryForCurrentTrack].length > 0;
             for (id item in songs) {
@@ -5021,6 +5991,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 NSString *name = song[@"songname"];
                 if (![mid isKindOfClass:[NSString class]] || !mid.length) continue;
                 if (![name isKindOfClass:[NSString class]]) continue;
+                id songIDValue = song[@"songid"];
+                NSString *songID = nil;
+                if ([songIDValue isKindOfClass:[NSNumber class]]) {
+                    songID = [songIDValue stringValue];
+                } else if ([songIDValue isKindOfClass:[NSString class]]) {
+                    songID = songIDValue;
+                }
                 NSMutableArray<NSString *> *artistNames = [NSMutableArray array];
                 id singers = song[@"singer"];
                 if ([singers isKindOfClass:[NSArray class]]) {
@@ -5041,6 +6018,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 if (score > bestScore) {
                     bestScore = score;
                     bestMID = mid;
+                    bestSongID = songID;
                     bestName = name;
                 }
             }
@@ -5051,34 +6029,93 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             // 换曲后别再为旧视频请求歌词详情
             if (generation != self.lyricsGeneration) return;
 
-            NSURL *lyricURL = LyricsURL(@"c.y.qq.com", @"/lyric/fcgi-bin/fcg_query_lyric_new.fcg", @[
-                [NSURLQueryItem queryItemWithName:@"songmid" value:bestMID],
-                [NSURLQueryItem queryItemWithName:@"format" value:@"json"],
-                [NSURLQueryItem queryItemWithName:@"nobase64" value:@"1"],
-                [NSURLQueryItem queryItemWithName:@"g_tk" value:@"5381"],
-            ]);
-            if (!lyricURL) {
-                finish(nil, @"QQ Music");
-                return;
-            }
-            NSMutableURLRequest *lyricRequest = [NSMutableURLRequest requestWithURL:lyricURL];
-            lyricRequest.timeoutInterval = 12;
-            [lyricRequest setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
-            [lyricRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
-           forHTTPHeaderField:@"User-Agent"];
-            [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
-                (void)lyricStatus;
-                NSString *lrc = nil;
-                if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
-                    [lyricJSON[@"lyric"] isKindOfClass:[NSString class]]) {
-                    lrc = lyricJSON[@"lyric"];
+            void (^fetchLRC)(void) = ^{
+                NSURL *lyricURL = LyricsURL(@"c.y.qq.com", @"/lyric/fcgi-bin/fcg_query_lyric_new.fcg", @[
+                    [NSURLQueryItem queryItemWithName:@"songmid" value:bestMID],
+                    [NSURLQueryItem queryItemWithName:@"format" value:@"json"],
+                    [NSURLQueryItem queryItemWithName:@"nobase64" value:@"1"],
+                    [NSURLQueryItem queryItemWithName:@"g_tk" value:@"5381"],
+                ]);
+                if (!lyricURL) {
+                    finish(nil, @"QQ Music");
+                    return;
                 }
-                NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
-                if (lines.count) {
-                    Log(@"lyrics: QQ Music hit \"%@\" (score %.2f)", bestName, bestScore);
+                NSMutableURLRequest *lyricRequest = [NSMutableURLRequest requestWithURL:lyricURL];
+                lyricRequest.timeoutInterval = 12;
+                [lyricRequest setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
+                [lyricRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+               forHTTPHeaderField:@"User-Agent"];
+                [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+                    (void)lyricStatus;
+                    NSString *lrc = nil;
+                    if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
+                        [lyricJSON[@"lyric"] isKindOfClass:[NSString class]]) {
+                        lrc = lyricJSON[@"lyric"];
+                    }
+                    NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
+                    if (lines.count) {
+                        Log(@"lyrics: QQ Music hit \"%@\" (score %.2f, LRC)", bestName, bestScore);
+                        finish(lines, @"QQ Music");
+                    } else {
+                        next();
+                    }
+                }];
+            };
+
+            // 先试 QRC：带逐词时间和行时长；失败再退回普通 LRC
+            NSString *songID = bestSongID.length ? bestSongID : @"0";
+            NSDictionary *payload = @{
+                @"comm": @{@"ct": @11, @"cv": @"1003006", @"v": @"1003006"},
+                @"req": @{
+                    @"module": @"music.musichallSong.PlayLyricInfo",
+                    @"method": @"GetPlayLyricInfo",
+                    @"param": @{
+                        @"songMid": bestMID,
+                        @"songID": @([songID longLongValue]),
+                        @"trans": @1,
+                        @"roma": @1,
+                        @"qrc": @1,
+                        @"type": @0,
+                    },
+                },
+            };
+            NSData *payloadData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+            NSMutableURLRequest *qrcRequest = [NSMutableURLRequest requestWithURL:
+                [NSURL URLWithString:@"https://u.y.qq.com/cgi-bin/musicu.fcg"]];
+            qrcRequest.HTTPMethod = @"POST";
+            qrcRequest.timeoutInterval = 12;
+            qrcRequest.HTTPBody = payloadData;
+            [qrcRequest setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            [qrcRequest setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
+            [qrcRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+           forHTTPHeaderField:@"User-Agent"];
+            [self lyricsJSONRequest:qrcRequest completion:^(id qrcJSON, NSInteger qrcStatus) {
+                (void)qrcStatus;
+                if (generation != self.lyricsGeneration) return;
+                NSString *hex = nil;
+                if ([qrcJSON isKindOfClass:[NSDictionary class]]) {
+                    id req = qrcJSON[@"req"];
+                    if ([req isKindOfClass:[NSDictionary class]]) {
+                        id data = req[@"data"];
+                        if ([data isKindOfClass:[NSDictionary class]] &&
+                            [data[@"lyric"] isKindOfClass:[NSString class]]) {
+                            hex = data[@"lyric"];
+                        }
+                    }
+                }
+                NSArray<LyricsLine *> *lines = nil;
+                if (hex.length) {
+                    NSString *decrypted = LyricsQRCContentFromEncryptedHex(hex);
+                    if (decrypted.length) {
+                        lines = ParseQQQRCContent(LyricsQRCContentFromXML(decrypted));
+                    }
+                }
+                if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
+                    Log(@"lyrics: QQ Music QRC hit \"%@\" (score %.2f)", bestName, bestScore);
                     finish(lines, @"QQ Music");
                 } else {
-                    next();
+                    Log(@"lyrics: QQ Music QRC unavailable for \"%@\", falling back to LRC", bestName);
+                    fetchLRC();
                 }
             }];
         }];
@@ -5277,7 +6314,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             [NSURLQueryItem queryItemWithName:@"client" value:@"pc"],
             [NSURLQueryItem queryItemWithName:@"id" value:bestID],
             [NSURLQueryItem queryItemWithName:@"accesskey" value:bestAccesskey],
-            [NSURLQueryItem queryItemWithName:@"fmt" value:@"lrc"],
+            [NSURLQueryItem queryItemWithName:@"fmt" value:@"krc"],
             [NSURLQueryItem queryItemWithName:@"charset" value:@"utf8"],
         ]);
         if (!lyricURL) {
@@ -5289,6 +6326,54 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [lyricRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
        forHTTPHeaderField:@"User-Agent"];
         [lyricRequest setValue:@"https://www.kugou.com/" forHTTPHeaderField:@"Referer"];
+        void (^fetchLRC)(void) = ^{
+            NSURL *lrcURL = LyricsURL(@"lyrics.kugou.com", @"/download", @[
+                [NSURLQueryItem queryItemWithName:@"ver" value:@"1"],
+                [NSURLQueryItem queryItemWithName:@"client" value:@"pc"],
+                [NSURLQueryItem queryItemWithName:@"id" value:bestID],
+                [NSURLQueryItem queryItemWithName:@"accesskey" value:bestAccesskey],
+                [NSURLQueryItem queryItemWithName:@"fmt" value:@"lrc"],
+                [NSURLQueryItem queryItemWithName:@"charset" value:@"utf8"],
+            ]);
+            if (!lrcURL) {
+                next();
+                return;
+            }
+            NSMutableURLRequest *lrcRequest = [NSMutableURLRequest requestWithURL:lrcURL];
+            lrcRequest.timeoutInterval = 12;
+            [lrcRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+           forHTTPHeaderField:@"User-Agent"];
+            [lrcRequest setValue:@"https://www.kugou.com/" forHTTPHeaderField:@"Referer"];
+            [self lyricsJSONRequest:lrcRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+                (void)lyricStatus;
+                if (generation != self.lyricsGeneration) return;
+                NSString *content = nil;
+                if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
+                    [lyricJSON[@"content"] isKindOfClass:[NSString class]]) {
+                    content = lyricJSON[@"content"];
+                }
+                NSData *decoded = content.length
+                    ? [[NSData alloc] initWithBase64EncodedString:content
+                                                          options:NSDataBase64DecodingIgnoreUnknownCharacters]
+                    : nil;
+                NSString *lrc = decoded.length
+                    ? [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding]
+                    : nil;
+                if (!lrc.length && decoded.length) {
+                    NSStringEncoding encoding =
+                        CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+                    lrc = [[NSString alloc] initWithData:decoded encoding:encoding];
+                }
+                NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
+                if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
+                    Log(@"lyrics: Kugou Music hit \"%@\" (score %.2f, LRC)", title, bestScore);
+                    finish(lines, @"Kugou Music");
+                } else {
+                    next();
+                }
+            }];
+        };
+
         [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
             (void)lyricStatus;
             if (generation != self.lyricsGeneration) return;
@@ -5301,21 +6386,28 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 ? [[NSData alloc] initWithBase64EncodedString:content
                                                       options:NSDataBase64DecodingIgnoreUnknownCharacters]
                 : nil;
+            NSString *krc = LyricsKRCContentFromData(decoded);
+            NSArray<LyricsLine *> *lines = ParseKugouKRCContent(krc);
+            if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
+                Log(@"lyrics: Kugou Music KRC hit \"%@\" (score %.2f)", title, bestScore);
+                finish(lines, @"Kugou Music");
+                return;
+            }
+            // 接口在无 KRC 时可能直接回普通 LRC
             NSString *lrc = decoded.length
                 ? [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding]
                 : nil;
             if (!lrc.length && decoded.length) {
-                // 少数条目不是 UTF-8，按 GB18030 再试一次
                 NSStringEncoding encoding =
                     CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
                 lrc = [[NSString alloc] initWithData:decoded encoding:encoding];
             }
-            NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
-            if (lines.count) {
-                Log(@"lyrics: Kugou Music hit \"%@\" (score %.2f)", title, bestScore);
+            lines = ParseSyncedLyrics(lrc);
+            if (lines.count && LyricsLinesHaveDisplayableText(lines)) {
+                Log(@"lyrics: Kugou Music hit \"%@\" (score %.2f, LRC)", title, bestScore);
                 finish(lines, @"Kugou Music");
             } else {
-                next();
+                fetchLRC();
             }
         }];
     }];
@@ -5421,6 +6513,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.seekTarget = target;
     self.lastSeekAt = [NSDate timeIntervalSinceReferenceDate];
     self.positionAnchorAt = self.lastSeekAt;
+    // seek 后旧偏差作废，重新密集校准几次再退避
+    self.musicClockStableSamples = 0;
     [self updateLyricsDisplay];
     if (self.popover.isShown) {
         [self updatePopover];
@@ -5904,13 +6998,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 // 系统元数据没有标题时用页面标题兜底（只在当前标题为空时生效）
-- (void)adoptPageTitleFromResult:(NSString *)result fieldIndex:(NSUInteger)fieldIndex {
+- (void)adoptPageTitle:(NSString *)rawTitle {
     if (self.titleText.length) return;
-    NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
-    if (parts.count <= fieldIndex) return;
-    NSString *title = [[parts subarrayWithRange:NSMakeRange(fieldIndex, parts.count - fieldIndex)]
-                          componentsJoinedByString:@"|"];
-    title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *title = [rawTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!title.length) return;
     self.titleText = title;
     self.artistText = nil;
@@ -5922,13 +7012,31 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
 }
 
+- (void)adoptPageTitleFromResult:(NSString *)result fieldIndex:(NSUInteger)fieldIndex {
+    NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
+    if (parts.count <= fieldIndex) return;
+    NSString *title = [[parts subarrayWithRange:NSMakeRange(fieldIndex, parts.count - fieldIndex)]
+                          componentsJoinedByString:@"|"];
+    [self adoptPageTitle:title];
+}
+
 - (BOOL)applyPageStateResult:(NSString *)result usePagePlaying:(BOOL)usePagePlaying {
     NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
     if (parts.count < 6) return NO;
 
+    // 最后一个字段是当前分集标题（多 P / 合集）；页面标题本身可能带 "|"，
+    // 标题区域要排除这个尾字段
+    BOOL hasPartTitle = parts.count >= 7;
+    NSUInteger titleEnd = hasPartTitle ? parts.count - 1 : parts.count;
+    if (hasPartTitle) {
+        [self applyPagePartTitle:parts.lastObject];
+    }
+
     // 系统元数据缺标题时用页面标题兜底；只信正在播放的视频
-    if ([parts[1] isEqualToString:@"playing"]) {
-        [self adoptPageTitleFromResult:result fieldIndex:5];
+    if ([parts[1] isEqualToString:@"playing"] && titleEnd > 5) {
+        NSString *pageTitle = [[parts subarrayWithRange:NSMakeRange(5, titleEnd - 5)]
+                                  componentsJoinedByString:@"|"];
+        [self adoptPageTitle:pageTitle];
     }
 
     BOOL changed = NO;
@@ -5983,10 +7091,14 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (!isfinite(offset) || fabs(offset) > 2.0) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (self.lastExternalClockCalibrationAt > 0 && now - self.lastExternalClockCalibrationAt < 30.0) {
+        double delta = offset - self.externalClockOffset;
         // 多次采样做低通，避免取整/往返误差让歌词来回跳
         self.externalClockOffset = self.externalClockOffset * 0.7 + offset * 0.3;
+        // 连续几次采样都贴合已有偏差，说明时钟已经对齐
+        self.musicClockStableSamples = fabs(delta) < 0.08 ? self.musicClockStableSamples + 1 : 0;
     } else {
         self.externalClockOffset = offset;
+        self.musicClockStableSamples = 1;
     }
     self.lastExternalClockCalibrationAt = now;
     if (fabs(self.externalClockOffset) >= 0.05) {
@@ -6007,7 +7119,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if ([self.musicClockUnavailableApps containsObject:bundleID]) return;
     if (![self appIsRunningWithBundleID:bundleID]) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (now - self.lastMusicClockAt < 2.0) return;
+    // 偏差收敛后没必要每 2 秒问一次播放器：前几次密集采样，稳定后降到 15 秒一问，
+    // 每次查询都是一次 Apple event，会唤醒播放器进程
+    NSTimeInterval interval = self.musicClockStableSamples >= 3 ? 15.0 : 2.0;
+    if (now - self.lastMusicClockAt < interval) return;
     self.lastMusicClockAt = now;
     self.musicClockInFlight = YES;
     NSString *requestedKey = self.lyricsTrackKey;
@@ -6161,8 +7276,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
-    Log(@"app became active (enabled=%d minimized=%d presented=%d)",
-        [self barEnabled], self.userCollapsed, self.presented);
+    Log(@"app became active (minimized=%d presented=%d)", self.userCollapsed, self.presented);
     // 应用被激活说明显示器已经点亮：兜底恢复熄屏时停掉的轮询
     [self resumeAfterDisplayWake];
     self.pausedProbeInterval = 5.0;
@@ -6170,8 +7284,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 前后台切换后系统可能隐藏关闭箱，重新声明一次
     ShowSystemModalCloseBox(YES);
     // 激活应用时系统可能把已经 dismiss 的系统模态条重新挂回来；
-    // 主开关关闭或用户已最小化时再压一次，保证左键开面板不会带出控制条
-    if (![self barEnabled] || self.userCollapsed) {
+    // 用户已最小化时再压一次，保证左键开面板不会带出控制条
+    if (self.userCollapsed) {
         [self dismissBar];
     }
 }
@@ -6180,7 +7294,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     Log(@"app resigned active");
     ShowSystemModalCloseBox(YES);
     // 面板关闭、焦点回到浏览器时再压一次，避免系统模态条在失焦瞬间残留
-    if (![self barEnabled] || self.userCollapsed) {
+    if (self.userCollapsed) {
         [self dismissBar];
     }
 }
