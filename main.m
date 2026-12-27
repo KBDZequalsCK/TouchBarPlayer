@@ -5,10 +5,13 @@
 #import <ImageIO/ImageIO.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <fcntl.h>
 #import <string.h>
+#import <float.h>
 
 typedef void (^MRNowPlayingInfoBlock)(CFDictionaryRef information);
 typedef void (*MRGetNowPlayingInfoFn)(dispatch_queue_t queue, MRNowPlayingInfoBlock block);
+typedef void (*MRGetIsPlayingFn)(dispatch_queue_t queue, void (^block)(Boolean playing));
 typedef Boolean (*MRSendCommandFn)(int command, NSDictionary *userInfo);
 
 static NSString *const kPlayItem = @"player.play";
@@ -181,6 +184,12 @@ static MRGetNowPlayingInfoFn NowPlayingInfoFunction(void) {
     return (MRGetNowPlayingInfoFn)MediaRemoteSymbol("MRMediaRemoteGetNowPlayingInfo");
 }
 
+// 系统维护的播放/暂停状态：部分播放器（如百度网盘）暂停后不刷新 Now Playing 快照，
+// 快照里的倍速会一直停在暂停前的值，只有这个接口能反映真实状态
+static MRGetIsPlayingFn NowPlayingIsPlayingFunction(void) {
+    return (MRGetIsPlayingFn)MediaRemoteSymbol("MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+}
+
 static NSString *PlaybackPositionOptionKey(void) {
     CFStringRef *symbol = (CFStringRef *)MediaRemoteSymbol("kMRMediaRemoteOptionPlaybackPosition");
     return symbol ? (__bridge NSString *)(*symbol) : @"kMRMediaRemoteOptionPlaybackPosition";
@@ -339,6 +348,34 @@ static NSUInteger ArtworkFingerprint(NSData *data) {
     return hash;
 }
 
+// Now Playing 会话快照：同一场会话（包括冻结的僵尸会话）每次轮询完全一致；
+// 换集、暂停、seek、重新播放都会让快照变化，据此区分“同一场僵尸会话”和真实的新会话
+static NSString *NowPlayingSessionKey(NSDictionary *dict) {
+    if (!dict) return nil;
+    NSString *title = dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
+    if (!title.length) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@|%.3f|%.3f|%.6f|%@",
+            title,
+            dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] ?: @"",
+            dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] ?: @"",
+            [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue],
+            [dict[@"kMRMediaRemoteNowPlayingInfoElapsedTime"] doubleValue],
+            [dict[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"] doubleValue],
+            dict[@"kMRMediaRemoteNowPlayingInfoTimestamp"] ?: @""];
+}
+
+static NSString *NowPlayingMediaKey(NSDictionary *dict) {
+    if (!dict) return nil;
+    NSString *title = dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
+    if (!title.length) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@|%.3f|%@",
+            title,
+            dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] ?: @"",
+            dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] ?: @"",
+            [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue],
+            dict[@"kMRMediaRemoteNowPlayingInfoArtist"] ?: @""];
+}
+
 // 面板只显示 64×64（2x 屏幕需要 128px），缩到 160px 足够清晰：
 // 解码成本和常驻位图内存都只有原来的四成左右
 static NSImage *ThumbnailImageFromData(NSData *data, CGFloat maxPixelSize) {
@@ -414,6 +451,23 @@ static NSString *PageStateJS(void) {
          "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'"
          "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(Date.now())+'|'+pageTitle()+'|'+partTitle();})()",
         PickerScannerJS(), PageTitleJS(), PagePartTitleJS()];
+}
+
+// 判断标签页里是否还有媒体：有 video 元素或正在播放的 audio 元素都算。
+// 常见视频嵌入 iframe 也算，避免把跨域播放误判成“页面里没有媒体”。
+// 返回 "media" 或 "none"，用来识别系统残留的僵尸 Now Playing 会话。
+static NSString *PageMediaScanJS(void) {
+    return @"(function(){"
+        "function mediaIn(doc){"
+        "try{if(doc.querySelector('video'))return true;"
+        "var as=doc.querySelectorAll('audio');for(var i=0;i<as.length;i++){if(!as[i].paused)return true;}}catch(e){}"
+        "return false;}"
+        "try{var fs=document.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
+        "try{if(fs[j].contentDocument&&mediaIn(fs[j].contentDocument))return 'media';}catch(e){}"
+        "try{var src=(fs[j].src||'').toLowerCase();"
+        "if(/youtube(-nocookie)?\\.com\\/embed|player\\.vimeo\\.com|player\\.bilibili\\.com|player\\.twitch\\.tv|open\\.spotify\\.com\\/embed|w\\.soundcloud\\.com\\/player|v\\.qq\\.com|player\\.youku\\.com|music\\.163\\.com/.test(src))return 'media';}catch(e){}}}catch(e){}"
+        "if(mediaIn(document))return 'media';"
+        "return 'none';})()";
 }
 
 // 站点自带选择器 + aria-label/文本兜底的“下一集/上一集”
@@ -1611,6 +1665,16 @@ static NSString *LyricsTrackKey(NSString *artist, NSString *title) {
     return [NSString stringWithFormat:@"%@|%@", (artist ?: @"").lowercaseString, trimmed.lowercaseString];
 }
 
+// Cache identity also includes rounded media duration so a live/remastered
+// version with the same artist/title cannot reuse a different recording's
+// lyrics. User-facing offsets/manual queries intentionally keep LyricsTrackKey.
+static NSString *LyricsCacheKey(NSString *artist, NSString *title, double duration) {
+    NSString *trackKey = LyricsTrackKey(artist, title);
+    if (!trackKey.length) return nil;
+    long long durationSeconds = isfinite(duration) && duration > 0 ? llround(duration) : 0;
+    return [NSString stringWithFormat:@"%@|duration:%lld", trackKey, durationSeconds];
+}
+
 static double LyricsTitleSimilarity(NSString *candidate, NSString *wanted) {
     NSString *a = LyricsNormalized(candidate);
     NSString *b = LyricsNormalized(wanted);
@@ -2564,6 +2628,24 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) double position;
 @property (nonatomic, assign) double seekTarget;
 @property (nonatomic, assign) NSTimeInterval lastSeekAt;
+// MediaRemote may continue returning the pre-seek snapshot for more than one
+// second. Keep the local seek target until the reported clock catches up.
+@property (nonatomic, assign) BOOL awaitingSeekClockCatchup;
+@property (nonatomic, assign) NSUInteger seekClockCatchupSamples;
+@property (nonatomic, strong) NSDate *seekRequestedAt;
+@property (nonatomic, strong) NSDate *lastNowPlayingTimestamp;
+@property (nonatomic, assign) BOOL launchPositionRecoveryChecked;
+@property (nonatomic, assign) double lastReportedElapsed;
+@property (nonatomic, assign) BOOL hasLastReportedElapsed;
+@property (nonatomic, assign) double pendingBackwardPosition;
+@property (nonatomic, assign) NSTimeInterval pendingBackwardAt;
+@property (nonatomic, strong) NSDate *pendingBackwardTimestamp;
+@property (nonatomic, assign) BOOL hasPendingBackwardPosition;
+@property (nonatomic, copy) NSString *projectBridgeDirectoryPath;
+@property (nonatomic, assign) int projectBridgeDirectoryFD;
+@property (nonatomic, strong) dispatch_source_t projectBridgeWatcher;
+@property (nonatomic, copy) NSDictionary *projectBridgeState;
+@property (nonatomic, assign) double projectBridgeLastAppliedUpdate;
 @property (nonatomic, assign) NSTimeInterval lastPlayToggleAt;
 // 触控栏播放键双击：跳到正在播放的页面；双击期间的状态用显式 Play/Pause 还原
 @property (nonatomic, assign) NSUInteger playTapCount;
@@ -2586,6 +2668,7 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) BOOL infoQueryInFlight;
 @property (nonatomic, assign) NSTimeInterval infoQueryStartedAt;
 @property (nonatomic, assign) NSUInteger infoQueryGeneration;
+@property (nonatomic, assign) NSUInteger nowPlayingRevision;
 @property (nonatomic, assign) NSTimeInterval sourceQueryStartedAt;
 @property (nonatomic, assign) NSUInteger sourceQueryGeneration;
 @property (nonatomic, assign) NSTimeInterval lastPollAt;
@@ -2603,6 +2686,19 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, copy) NSString *nowPlayingSourceBrowserBundleID;
 @property (nonatomic, copy) NSString *nowPlayingSourceAppBundleID;
 @property (nonatomic, assign) NSInteger nowPlayingSourceMissCount;
+// 系统“正在播放”可能残留已经关闭的视频（Safari 关标签后不清理 Now Playing 会话）：
+// 记下当前会话快照，确认是僵尸会话后按无媒体处理，直到系统上报一场新会话
+@property (nonatomic, copy) NSString *currentSessionKey;
+@property (nonatomic, copy) NSString *currentMediaKey;
+@property (nonatomic, copy) NSString *loggedPositionSessionKey;
+@property (nonatomic, copy) NSString *staleSessionKey;
+// 系统报暂停但快照倍速仍是旧值的会话（百度网盘等暂停后不刷新快照）：
+// 这场会话的时间戳不可信，进度改用本地时钟推进，日志也只记一次
+@property (nonatomic, copy) NSString *staleClockSessionKey;
+@property (nonatomic, assign) NSInteger clockOverrunCount;
+@property (nonatomic, assign) NSInteger pageMissingProbeCount;
+@property (nonatomic, assign) BOOL pageProbeInFlight;
+@property (nonatomic, assign) NSTimeInterval lastPageProbeAt;
 @property (nonatomic, strong) NSMutableSet<NSString *> *jsUnsupportedBrowsers;
 @property (nonatomic, strong) NSMutableSet<NSString *> *warnedPermissionKeys;
 // 运行中的应用列表缓存：一次 poll 会多次判断浏览器是否在运行，避免反复遍历
@@ -2612,6 +2708,7 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, copy) NSString *artistText;
 @property (nonatomic, strong) NSArray<LyricsLine *> *lyricsLines;
 @property (nonatomic, copy) NSString *lyricsTrackKey;
+@property (nonatomic, copy) NSString *lyricsCacheIdentity;
 // 上次算 key 用的标题/歌手：内容没变时不再重复拼字符串
 @property (nonatomic, copy) NSString *lyricsKeyTitle;
 @property (nonatomic, copy) NSString *lyricsKeyArtist;
@@ -3003,6 +3100,144 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 @implementation AppDelegate
 
+- (NSDictionary *)matchingProjectBridgeStateForTitle:(NSString *)title
+                                                artist:(NSString *)artist
+                                              duration:(double)duration {
+    NSDictionary *state = self.projectBridgeState;
+    if (![state isKindOfClass:[NSDictionary class]]) return nil;
+    double updatedAt = [state[@"updatedAt"] doubleValue];
+    NSTimeInterval age = (NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
+    if (!isfinite(age) || age < -0.5) return nil;
+    pid_t processID = (pid_t)[state[@"processId"] intValue];
+    if (processID <= 0 ||
+        ![NSRunningApplication runningApplicationWithProcessIdentifier:processID]) {
+        return nil;
+    }
+
+    // A confirmed project source uses the latest play/pause/seek anchor until
+    // the next action. Before MediaRemote identifies that source, only accept
+    // a fresh snapshot so an old file cannot attach itself to unrelated media.
+    NSString *sourceApp = self.nowPlayingSourceAppBundleID;
+    BOOL confirmedProjectSource = NO;
+    if ([sourceApp hasPrefix:@"FallbackIdentifier-"]) {
+        NSString *pidText = [sourceApp substringFromIndex:@"FallbackIdentifier-".length];
+        long long sourcePID = 0;
+        NSScanner *scanner = [NSScanner scannerWithString:pidText];
+        if (![scanner scanLongLong:&sourcePID] || !scanner.isAtEnd || sourcePID != processID) {
+            return nil;
+        }
+        confirmedProjectSource = YES;
+    } else if (sourceApp.length) {
+        return nil;
+    }
+    if (!confirmedProjectSource && age > 2.5) return nil;
+
+    NSString *bridgeTitle = state[@"title"];
+    NSString *bridgeArtist = state[@"artist"];
+    if (title.length &&
+        !LyricsStringsEqual(LyricsNormalized(bridgeTitle ?: @""), LyricsNormalized(title))) {
+        return nil;
+    }
+    if (title.length && artist.length && bridgeArtist.length &&
+        !LyricsStringsEqual(LyricsNormalized(bridgeArtist), LyricsNormalized(artist))) {
+        return nil;
+    }
+    double bridgeDuration = [state[@"duration"] doubleValue];
+    if (duration > 0 && bridgeDuration > 0 && fabs(duration - bridgeDuration) > 3.0) {
+        return nil;
+    }
+    return state;
+}
+
+- (void)applyProjectBridgeStateIfMatchingCurrentMedia {
+    NSDictionary *state = [self matchingProjectBridgeStateForTitle:self.titleText
+                                                             artist:self.artistText
+                                                           duration:self.duration];
+    if (!state) return;
+    double updatedAt = [state[@"updatedAt"] doubleValue];
+    if (updatedAt <= self.projectBridgeLastAppliedUpdate) return;
+    self.projectBridgeLastAppliedUpdate = updatedAt;
+    NSTimeInterval age = MAX(0, NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
+    double rate = [state[@"playbackRate"] doubleValue];
+    BOOL playing = [state[@"playing"] boolValue];
+    double duration = [state[@"duration"] doubleValue];
+    double position = [state[@"position"] doubleValue] + (playing ? age * MAX(rate, 0.0) : 0.0);
+    if (duration > 0) position = MIN(position, duration);
+    self.position = MAX(position, 0);
+    self.positionAnchorAt = [NSDate timeIntervalSinceReferenceDate];
+    self.lastNowPlayingTimestamp = NSDate.date;
+    if (!self.titleText.length || !self.nowPlayingSourceAppBundleID.length) {
+        self.titleText = [state[@"title"] isKindOfClass:[NSString class]]
+            ? state[@"title"] : self.titleText;
+        self.artistText = [state[@"artist"] isKindOfClass:[NSString class]]
+            ? state[@"artist"] : self.artistText;
+        if (!self.nowPlayingSourceAppBundleID.length) {
+            self.nowPlayingSourceAppBundleID =
+                [NSString stringWithFormat:@"FallbackIdentifier-%@", state[@"processId"]];
+            self.nowPlayingSourceKnown = YES;
+            self.nowPlayingSourceBrowserBundleID = nil;
+        }
+        self.hasMedia = self.titleText.length > 0;
+        [self lyricsTrackDidChangeIfNeeded];
+    }
+    self.duration = duration > 0 ? duration : self.duration;
+    self.mediaPlaybackRate = playing ? (rate > 0 ? rate : 1.0) : 0;
+    self.playing = playing;
+    self.lastPlaying = playing;
+    self.awaitingSeekClockCatchup = NO;
+    self.seekClockCatchupSamples = 0;
+    self.hasPendingBackwardPosition = NO;
+    Log(@"project bridge accepted position=%.3f playing=%d", self.position, playing);
+    [self updatePlayButtonState];
+    [self updateLyricsDisplay];
+    [self refreshFastTimer];
+    if (self.popover.isShown) [self updatePopover];
+}
+
+- (void)readProjectBridgeState {
+    if (!self.projectBridgeDirectoryPath.length) return;
+    NSString *file = [self.projectBridgeDirectoryPath stringByAppendingPathComponent:@"project-playback.json"];
+    NSData *data = [NSData dataWithContentsOfFile:file];
+    if (!data.length || data.length > 8192) return;
+    NSError *error = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
+    if (error || ![json isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *state = json;
+    if ([state[@"updatedAt"] doubleValue] <= [self.projectBridgeState[@"updatedAt"] doubleValue]) return;
+    self.projectBridgeState = [state copy];
+    [self applyProjectBridgeStateIfMatchingCurrentMedia];
+}
+
+- (void)setupProjectBridgeWatcher {
+    self.projectBridgeDirectoryPath =
+        [@"~/Library/Application Support/TouchBarPlayer" stringByExpandingTildeInPath];
+    [[NSFileManager defaultManager] createDirectoryAtPath:self.projectBridgeDirectoryPath
+                              withIntermediateDirectories:YES
+                                               attributes:@{ NSFilePosixPermissions: @0700 }
+                                                    error:nil];
+    self.projectBridgeDirectoryFD = open(self.projectBridgeDirectoryPath.fileSystemRepresentation, O_EVTONLY);
+    if (self.projectBridgeDirectoryFD >= 0) {
+        dispatch_source_t source = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_VNODE,
+            (uintptr_t)self.projectBridgeDirectoryFD,
+            DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE,
+            dispatch_get_main_queue()
+        );
+        self.projectBridgeWatcher = source;
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(source, ^{
+            [weakSelf readProjectBridgeState];
+        });
+        int fd = self.projectBridgeDirectoryFD;
+        dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+        dispatch_resume(source);
+    } else {
+        self.projectBridgeDirectoryFD = -1;
+        Log(@"project playback bridge watcher unavailable");
+    }
+    [self readProjectBridgeState];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     // 单实例保护：两个进程会抢同一个 system modal 控制条和 Control Strip 图标
     NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
@@ -3045,6 +3280,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.focusTabQueue = dispatch_queue_create("local.touchbarplayer.focustab", DISPATCH_QUEUE_SERIAL);
     self.artworkQueue = dispatch_queue_create("local.touchbarplayer.artwork", DISPATCH_QUEUE_SERIAL);
     self.musicClockQueue = dispatch_queue_create("local.touchbarplayer.musicclock", DISPATCH_QUEUE_SERIAL);
+    self.projectBridgeDirectoryFD = -1;
     self.activeBrowserBundleID = [self frontmostBrowserBundleID];
     self.pausedProbeInterval = 5.0;
     self.pageSyncInterval = 2.0;
@@ -3084,6 +3320,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self setupStatusItem];
     [self setupControlStripItem];
     [self setupNowPlayingNotifications];
+    [self setupProjectBridgeWatcher];
 
     // 主定时器由 poll 按当前状态自行重排；歌词定时器只在需要时创建（见 refreshFastTimer）
     // 若应用是在熄屏状态下被拉起（登录项等），先按真实状态进入休眠，等唤醒信号再恢复
@@ -3514,6 +3751,19 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
     NSRunningApplication *app =
         [NSRunningApplication runningApplicationsWithBundleIdentifier:appBundle].firstObject;
+    if (!app && [appBundle hasPrefix:@"FallbackIdentifier-"]) {
+        NSString *pidText = [appBundle substringFromIndex:@"FallbackIdentifier-".length];
+        NSScanner *scanner = [NSScanner scannerWithString:pidText];
+        long long processID = 0;
+        if ([scanner scanLongLong:&processID] && scanner.isAtEnd && processID > 0) {
+            app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)processID];
+            if (app) Log(@"jump target resolved from Electron fallback PID");
+        }
+    }
+    if (!app) {
+        Log(@"jump target application unavailable");
+        return;
+    }
     [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 
     if (!browser.length) return;
@@ -3579,7 +3829,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         }
     }
     NSString *title = self.titleText.length ? self.titleText : @"Touch Bar Player";
-    NSString *artist = self.artistText ?: @"";
+    NSString *artist = self.hasMedia ? (self.artistText ?: @"") : @"";
     // 每轮 poll 都会调到这里：标题/歌手没变就不再拼 tooltip、不再写按钮
     if (LyricsStringsEqual(self.lastStatusTitle, title) &&
         LyricsStringsEqual(self.lastStatusArtist, artist)) {
@@ -3624,7 +3874,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.popoverTitle.stringValue = title;
         self.popoverTitle.toolTip = self.titleText.length ? self.titleText : nil;
     }
-    NSString *artist = self.artistText ?: @"";
+    NSString *artist = self.hasMedia ? (self.artistText ?: @"") : @"";
     if (![self.popoverArtist.stringValue isEqualToString:artist]) {
         self.popoverArtist.stringValue = artist;
         self.popoverArtist.toolTip = artist.length ? artist : nil;
@@ -3690,6 +3940,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         [self presentBar];
     }
     [self poll];
+    // 用户点图标说明正要操作：先确认系统会话不是已经关掉的视频
+    [self verifyNowPlayingSessionAgainstPageForce:YES];
 }
 
 - (void)quit {
@@ -3972,6 +4224,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 回到浏览器就重置页面同步退避：多 P 分集标题、倍速都能尽快读到
     self.lastPageSyncAt = 0;
     self.pageSyncInterval = 2.0;
+    // 回到系统 Now Playing 的来源浏览器：校验会话是否还真的存在（关标签后的僵尸会话）
+    if ([bundleID isEqualToString:self.nowPlayingSourceBrowserBundleID ?: @""]) {
+        [self verifyNowPlayingSessionAgainstPageForce:YES];
+    }
     if ([bundleID isEqualToString:self.activeBrowserBundleID]) return;
     self.activeBrowserBundleID = bundleID;
     Log(@"active browser: %@", BrowserInfo(bundleID)[@"name"]);
@@ -4013,6 +4269,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.screenAsleep = NO;
     Log(@"display active; polling resumed");
     [self poll];
+    // 熄屏期间浏览器可能已经关掉了视频：唤醒后立即校验一次，别让僵尸会话留在控制条上
+    [self verifyNowPlayingSessionAgainstPageForce:YES];
     [self updateLyricsDisplay];
     [self refreshFastTimer];
 }
@@ -4076,6 +4334,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             Log(@"now playing source: %@ (bundle=%@ parent=%@ app=%@)",
                 browser ?: @"non-browser", bundle ?: @"-", parent ?: @"-", appBundle ?: @"-");
         }
+        [self applyProjectBridgeStateIfMatchingCurrentMedia];
         [self refreshControlAvailability];
         return;
     }
@@ -4172,6 +4431,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)poll {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     self.lastPollAt = now;
+    [self readProjectBridgeState];
     [self requestNowPlayingInfo];
 
     // 来源变化很少：有通知时应用变更会立刻触发查询，这里只做很慢的兜底
@@ -4209,15 +4469,45 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.infoQueryStartedAt = now;
     self.infoQueryGeneration += 1;
     NSUInteger generation = self.infoQueryGeneration;
-    getInfo(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^(CFDictionaryRef info) {
+    NSUInteger revision = self.nowPlayingRevision;
+    dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    getInfo(queue, ^(CFDictionaryRef info) {
         // 回调返回后框架可能立刻释放字典；跨队列使用前复制一份持有
         NSDictionary *dict = info ? [(__bridge NSDictionary *)info copy] : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != self.infoQueryGeneration) return;
-            self.infoQueryInFlight = NO;
-            [self applyNowPlaying:dict];
+        // 快照里的倍速可能已经过期：再问一次系统真实的播放/暂停状态，
+        // 两路结果一起交给主线程，避免用陈旧快照覆盖正确状态
+        MRGetIsPlayingFn getIsPlaying = NowPlayingIsPlayingFunction();
+        if (!getIsPlaying) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self finishNowPlayingQuery:dict
+                              systemPlaying:nil
+                                 generation:generation
+                                   revision:revision];
+            });
+            return;
+        }
+        getIsPlaying(queue, ^(Boolean playing) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self finishNowPlayingQuery:dict
+                              systemPlaying:@(playing)
+                                 generation:generation
+                                   revision:revision];
+            });
         });
     });
+}
+
+- (void)finishNowPlayingQuery:(NSDictionary *)dict
+                systemPlaying:(NSNumber *)systemPlaying
+                   generation:(NSUInteger)generation
+                     revision:(NSUInteger)revision {
+    if (generation != self.infoQueryGeneration) return;
+    self.infoQueryInFlight = NO;
+    // A Now Playing notification invalidates a snapshot already being paired
+    // with the async playing-state query. The notification path schedules a
+    // fresh poll, so never apply the older half-pair here.
+    if (revision != self.nowPlayingRevision) return;
+    [self applyNowPlaying:dict systemPlaying:systemPlaying];
 }
 
 - (void)setupNowPlayingNotifications {
@@ -4248,6 +4538,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     BOOL sourceMayHaveChanged =
         [notification.name isEqualToString:self.nowPlayingAppChangedNotificationName];
     dispatch_async(dispatch_get_main_queue(), ^{
+        self.nowPlayingRevision += 1;
+        self.infoQueryGeneration += 1;
+        self.infoQueryInFlight = NO;
         if (sourceMayHaveChanged) self.sourceQueryRequested = YES;
         // 熄屏期间不做任何查询；若唤醒通知漏送而显示器其实已经点亮，这里顺手纠正
         if (self.screenAsleep) {
@@ -4354,7 +4647,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.lyricsTimer = timer;
 }
 
-- (void)applyNowPlaying:(NSDictionary *)dict {
+- (void)applyNowPlaying:(NSDictionary *)dict systemPlaying:(NSNumber *)systemPlaying {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     double duration = [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue];
     double elapsed = [dict[@"kMRMediaRemoteNowPlayingInfoElapsedTime"] doubleValue];
     double rate = [dict[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"] doubleValue];
@@ -4364,9 +4658,91 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (!isfinite(duration) || duration < 0) duration = 0;
     if (!isfinite(elapsed) || elapsed < 0) elapsed = 0;
     if (!isfinite(rate)) rate = 0;
+    NSDictionary *projectBridge = [self matchingProjectBridgeStateForTitle:title
+                                                                     artist:artist
+                                                                   duration:duration];
+    BOOL projectBridgeActive = projectBridge != nil;
+    BOOL projectBridgePlaying = [projectBridge[@"playing"] boolValue];
+    if (projectBridgeActive) {
+        double updatedAt = [projectBridge[@"updatedAt"] doubleValue];
+        NSTimeInterval age = MAX(0, NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
+        rate = projectBridgePlaying ? MAX([projectBridge[@"playbackRate"] doubleValue], 0.0) : 0;
+        elapsed = [projectBridge[@"position"] doubleValue] + (projectBridgePlaying ? age * rate : 0.0);
+        timestamp = NSDate.date;
+        self.projectBridgeLastAppliedUpdate = updatedAt;
+    }
+    if (title.length && ![title isEqualToString:self.titleText]) {
+        self.lastNowPlayingTimestamp = nil;
+        self.hasLastReportedElapsed = NO;
+        self.hasPendingBackwardPosition = NO;
+    }
+    // 系统层维护的播放/暂停状态才权威：百度网盘等播放器暂停后不刷新快照，
+    // 快照里的倍速会一直停留在暂停前的值
+    BOOL systemPaused = projectBridgeActive
+        ? !projectBridgePlaying
+        : (systemPlaying != nil && ![systemPlaying boolValue]);
+    BOOL outOfOrderTimestamp =
+        !systemPaused && self.playing && timestamp && self.lastNowPlayingTimestamp &&
+        [timestamp timeIntervalSinceDate:self.lastNowPlayingTimestamp] < -0.05;
+    BOOL timestampAdvanced = timestamp &&
+        (!self.lastNowPlayingTimestamp ||
+         [timestamp compare:self.lastNowPlayingTimestamp] == NSOrderedDescending);
+    BOOL locallyPaused = systemPaused && !self.playing && self.lastPlayToggleAt > 0 &&
+                         now - self.lastPlayToggleAt < 1.5;
+    BOOL elapsedRegressed = self.hasLastReportedElapsed && self.playing && !systemPaused &&
+                            elapsed < self.lastReportedElapsed - 0.12;
+    if (elapsedRegressed) {
+        Log(@"observed backward elapsed old=%.3f new=%.3f", self.lastReportedElapsed, elapsed);
+    }
+    if (!systemPaused) {
+        self.lastReportedElapsed = elapsed;
+        self.hasLastReportedElapsed = YES;
+    }
+
+    // 浏览器关闭标签后可能不清理 Now Playing：会话时间轴冻结却仍报“播放中”。
+    // 已经确认过的僵尸会话快照直接按无媒体处理，否则每次轮询都会把它重新捡回来
+    NSString *sessionKey = NowPlayingSessionKey(dict);
+    BOOL staleSession = sessionKey.length > 0 && [sessionKey isEqualToString:self.staleSessionKey];
+    BOOL overrun = NO;
+    if (!staleSession && !systemPaused && duration > 0 && rate > 0.001 && timestamp) {
+        // 推算位置早已越过片尾：真实播放不可能停在片尾之外，连续两次确认就认定会话已结束。
+        // 刚 seek 过的结果不可信，跳过这一轮判断；暂停时快照时间戳本来就不动，不能按越界处理
+        BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
+        double rawPosition = elapsed + -[timestamp timeIntervalSinceNow] * rate;
+        overrun = !justSought && rawPosition > duration + 2.0;
+    }
+    self.clockOverrunCount = overrun ? self.clockOverrunCount + 1 : 0;
+    if (!staleSession && self.clockOverrunCount >= 2) {
+        self.clockOverrunCount = 0;
+        staleSession = YES;
+        self.staleSessionKey = sessionKey;
+        Log(@"stale now playing session: clock passed the end (\"%@\")", title ?: @"");
+    }
+    self.currentSessionKey = sessionKey;
+    self.currentMediaKey = NowPlayingMediaKey(dict);
+
+    // 快照冻结判定：系统报暂停、快照倍速却还是暂停前的值，说明这场会话不再刷新快照。
+    // 记下会话键，之后进度不再用它的时间戳推算，改用本地时钟（暂停时冻结、恢复后继续）
+    BOOL staleClock = sessionKey.length > 0 && [sessionKey isEqualToString:self.staleClockSessionKey];
+    // Only freeze a clock that this process has already observed playing.
+    // On launch the local position is zero and MediaRemote can briefly pair a
+    // paused state with the previous positive rate; treating that first
+    // snapshot as stale would replace a real mid-track elapsed value with 0.
+    BOOL hadEstablishedPlaybackClock = self.hasMedia && self.playing && self.positionAnchorAt > 0;
+    if (!staleClock && hadEstablishedPlaybackClock && systemPaused &&
+        rate > 0.001 && sessionKey.length > 0) {
+        staleClock = YES;
+        self.staleClockSessionKey = sessionKey;
+        Log(@"system paused while snapshot rate=%.2f; keeping local clock (\"%@\")", rate, title ?: @"");
+    } else if (staleClock && !systemPaused && rate <= 0.001) {
+        // A new, explicit stopped snapshot invalidates the old frozen-clock
+        // decision. A later playback session can then anchor from MediaRemote.
+        self.staleClockSessionKey = nil;
+        staleClock = NO;
+    }
 
     // 直播和部分站点不给时长：只要有标题就保留控制条，避免把正在播放的会话当成已结束
-    BOOL hasMedia = duration > 0 || title.length > 0;
+    BOOL hasMedia = (duration > 0 || title.length > 0) && !staleSession;
     BOOL wasHasMedia = self.hasMedia;
     self.hasMedia = hasMedia;
     BOOL browserAllows = ![self browserOnly] || [self browserIsFrontmost];
@@ -4378,6 +4754,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         if (wasHasMedia || self.missCount == 1) {
             // 播放结束或浏览器已退出：立即清掉缓存，避免面板继续显示上一个视频
             self.titleText = nil;
+            self.artistText = nil;
             self.artworkImage = nil;
             self.artworkFingerprint = 0;
             self.artworkIdentifier = nil;
@@ -4385,6 +4762,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             self.lastArtworkAttemptAt = 0;
             self.artworkGeneration += 1;
             self.pagePlaying = NO;
+            self.hasPendingBackwardPosition = NO;
             self.duration = 0;
             self.position = 0;
             self.externalClockOffset = 0;
@@ -4436,26 +4814,118 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         Log(@"bar presented");
     }
 
-    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     // 时间轴推算用的倍速：浏览器源以页面实际倍速为准（系统可能滞后，部分站点恒报 0），
     // 暂停时不要用页面残留的倍速外推
     double clockRate = rate;
-    if ([self browserMediaSource] && self.rate > 0 && (self.playing || self.pagePlaying)) {
+    if (systemPaused) {
+        // 暂停后快照时间戳是冻结的，用旧倍速外推会让进度和歌词持续往前跑
+        clockRate = 0;
+    } else if ([self browserMediaSource] && self.rate > 0 && (self.playing || self.pagePlaying)) {
         clockRate = self.rate;
     }
     BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
+    if (self.awaitingSeekClockCatchup && self.lastSeekAt > 0 &&
+        now - self.lastSeekAt > 8.0) {
+        // Don't let one unresponsive/quantized source keep the seek guard
+        // active forever. The regular backward-snapshot guard remains in force.
+        self.awaitingSeekClockCatchup = NO;
+        self.seekClockCatchupSamples = 0;
+        Log(@"seek clock catch-up guard expired");
+    }
     double position;
-    if (justSought) {
+    if (locallyPaused) {
+        // The Touch Bar action already froze our local interpolated position.
+        // A slightly later MediaRemote pause snapshot can contain a newer
+        // elapsed sample; do not advance the lyric after the user paused.
+        position = self.position;
+    } else if (justSought) {
         // 刚 seek 过：系统可能还回传旧 elapsed，先用本地目标位置平滑推进
         position = self.seekTarget + (clockRate > 0 ? (now - self.lastSeekAt) * clockRate : 0);
+    } else if (staleClock) {
+        // 快照时间戳停在旧位置：暂停时冻结在暂停那一刻，恢复播放后从当前位置继续推进，
+        // 否则暂停期间会被旧倍速继续外推，恢复播放又会把暂停时长一次性算进进度
+        double advance = 0;
+        if (!systemPaused && clockRate > 0 && self.positionAnchorAt > 0) {
+            advance = (now - self.positionAnchorAt) * clockRate;
+        }
+        position = self.position + advance;
     } else {
-        position = elapsed;
+        double reportedPosition = elapsed;
         if (clockRate > 0 && timestamp) {
-            position += -[timestamp timeIntervalSinceNow] * clockRate;
+            reportedPosition += -[timestamp timeIntervalSinceNow] * clockRate;
+        }
+        // A seek changes the local target immediately, while MediaRemote can
+        // publish the old elapsed/timestamp snapshot for several polls. If it
+        // is still materially behind or ahead of our target, keep the local
+        // interpolated clock instead of making lyrics jump back. Release this
+        // guard as soon as the system report catches up within tolerance.
+        if (outOfOrderTimestamp) {
+            position = [self interpolatedPosition];
+            Log(@"ignored out-of-order Now Playing timestamp");
+        } else if (self.awaitingSeekClockCatchup && !staleClock && duration > 0) {
+            double expected = [self interpolatedPosition];
+            double delta = fabs(reportedPosition - expected);
+            BOOL closeEnough = delta < 0.12;
+            if (!closeEnough || self.seekClockCatchupSamples < 2) {
+                position = expected;
+                justSought = YES;
+                if (closeEnough) self.seekClockCatchupSamples += 1;
+            } else {
+                self.awaitingSeekClockCatchup = NO;
+                self.seekClockCatchupSamples = 0;
+                position = reportedPosition;
+            }
+        } else {
+            position = reportedPosition;
         }
     }
     if (duration > 0 && position > duration) position = duration;
     if (position < 0) position = 0;
+    if (!self.launchPositionRecoveryChecked && title.length) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSDictionary *saved = [defaults dictionaryForKey:@"LastNowPlayingPosition"];
+        NSString *mediaKey = NowPlayingMediaKey(dict);
+        NSDate *savedAt = [saved[@"savedAt"] isKindOfClass:[NSDate class]] ? saved[@"savedAt"] : nil;
+        NSDate *savedSystemTimestamp = [saved[@"systemTimestamp"] isKindOfClass:[NSDate class]]
+            ? saved[@"systemTimestamp"] : nil;
+        NSTimeInterval age = savedAt ? [[NSDate date] timeIntervalSinceDate:savedAt] : DBL_MAX;
+        BOOL sameMedia = [mediaKey isEqualToString:saved[@"mediaKey"]];
+        BOOL snapshotDidNotAdvance = !timestamp || !savedSystemTimestamp ||
+            [timestamp timeIntervalSinceDate:savedSystemTimestamp] <= 0.05;
+        double savedPosition = [saved[@"position"] doubleValue];
+        double savedRate = [saved[@"rate"] doubleValue];
+        BOOL savedWasPlaying = [saved[@"playing"] boolValue];
+        BOOL savedAnchorStillFresh = savedAt && age >= 0 && age <= 20.0;
+        if (savedAnchorStillFresh && !sameMedia) {
+            // The first snapshot after relaunch can still belong to the old
+            // Now Playing source. Keep the short-lived anchor until the
+            // actual media identity arrives, rather than consuming it here.
+            Log(@"deferred recent position recovery until matching media");
+        } else {
+            self.launchPositionRecoveryChecked = YES;
+        }
+        if (sameMedia && age >= 0 && age <= 20.0 && snapshotDidNotAdvance &&
+            isfinite(savedPosition) && savedPosition >= 0 &&
+            fabs(position - savedPosition) > 0.8) {
+            double restored = savedPosition +
+                (savedWasPlaying ? age * MAX(savedRate, 0.0) : 0.0);
+            position = duration > 0 ? MIN(restored, duration) : restored;
+            self.seekTarget = position;
+            self.lastSeekAt = now;
+            self.awaitingSeekClockCatchup = YES;
+            self.seekClockCatchupSamples = 0;
+            Log(@"restored recent local position age=%.2f system=%.3f restored=%.3f",
+                age, [saved[@"position"] doubleValue], position);
+        }
+        if (self.launchPositionRecoveryChecked) {
+            [defaults removeObjectForKey:@"LastNowPlayingPosition"];
+        }
+    }
+    if (sessionKey.length && ![sessionKey isEqualToString:self.loggedPositionSessionKey]) {
+        self.loggedPositionSessionKey = sessionKey;
+        Log(@"initial media clock elapsed=%.3f rate=%.3f system_paused=%d adopted=%.3f stale_clock=%d",
+            elapsed, rate, systemPaused, position, staleClock);
+    }
     // 系统每次轮询的 elapsed 可能因上报延迟来回抖几十毫秒；
     // 倍速和时长都没变时，误差在容差内就沿用本地插值位置，避免歌词高亮来回跳。
     BOOL sameClock = !justSought && self.playing && self.positionAnchorAt > 0 &&
@@ -4465,8 +4935,72 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (sameClock) {
         double estimated = [self interpolatedPosition];
         double delta = fabs(position - estimated);
-        if (delta > 0.8) clockJumped = YES;
-        else if (delta < 0.35) position = estimated;
+        // Project-side seeks update MediaSession immediately, but MediaRemote
+        // can still deliver the previous snapshot afterward. A large backward
+        // jump is therefore a stale report, not a real user seek; keep the
+        // locally interpolated clock until the system catches up. Forward
+        // jumps remain genuine external seeks and reset lyric animation.
+        BOOL freshBackwardSeek = position < estimated - 0.12 &&
+            elapsedRegressed && timestampAdvanced && !outOfOrderTimestamp;
+        if (freshBackwardSeek) {
+            // Project-side seeks arrive as a fresh MediaRemote timestamp with
+            // a lower elapsed value. Accept that target immediately, then keep
+            // it as the local anchor while any post-seek old snapshot catches up.
+            self.seekTarget = position;
+            self.lastSeekAt = now;
+            self.seekRequestedAt = [NSDate date];
+            self.awaitingSeekClockCatchup = YES;
+            self.seekClockCatchupSamples = 0;
+            self.hasPendingBackwardPosition = NO;
+            justSought = YES;
+            clockJumped = YES;
+            Log(@"accepted fresh backward seek position=%.3f", position);
+        } else if (position < estimated - 0.12) {
+            NSTimeInterval pendingAge = now - self.pendingBackwardAt;
+            BOOL pendingTimestampIsOrdered =
+                (!timestamp && !self.pendingBackwardTimestamp) ||
+                (timestamp && self.pendingBackwardTimestamp &&
+                 [timestamp compare:self.pendingBackwardTimestamp] != NSOrderedAscending);
+            double expectedPendingPosition = self.pendingBackwardPosition +
+                MAX(pendingAge, 0.0) * MAX(clockRate, 0.0);
+            BOOL confirmsBackwardSeek = self.hasPendingBackwardPosition &&
+                pendingAge >= 0.08 && pendingAge <= 2.0 && pendingTimestampIsOrdered &&
+                fabs(position - expectedPendingPosition) <= 0.35;
+            if (confirmsBackwardSeek) {
+                self.hasPendingBackwardPosition = NO;
+                clockJumped = YES;
+                Log(@"confirmed backward seek after stable MediaRemote samples");
+            } else {
+                BOOL pendingExpired = !self.hasPendingBackwardPosition || pendingAge > 2.0;
+                if (pendingAge > 2.0 && !elapsedRegressed) {
+                    self.hasPendingBackwardPosition = NO;
+                }
+                if ((pendingExpired || elapsedRegressed) && elapsedRegressed && !outOfOrderTimestamp) {
+                    self.hasPendingBackwardPosition = YES;
+                    self.pendingBackwardPosition = position;
+                    self.pendingBackwardAt = now;
+                    self.pendingBackwardTimestamp = timestamp;
+                    Log(@"held backward position candidate delta=%.3f", estimated - position);
+                }
+                position = estimated;
+            }
+        } else if (self.hasPendingBackwardPosition) {
+            self.hasPendingBackwardPosition = NO;
+        }
+        if (!self.hasPendingBackwardPosition && delta > 0.8) {
+            clockJumped = YES;
+            if (timestampAdvanced && !outOfOrderTimestamp) {
+                // Forward project seeks need the same catch-up protection as
+                // backward ones; a delayed pre-seek sample must not undo them.
+                self.seekTarget = position;
+                self.lastSeekAt = now;
+                self.seekRequestedAt = [NSDate date];
+                self.awaitingSeekClockCatchup = YES;
+                self.seekClockCatchupSamples = 0;
+            }
+        } else if (!self.hasPendingBackwardPosition && delta < 0.35) {
+            position = estimated;
+        }
     }
     double previousPosition = self.position;
     double previousDuration = self.duration;
@@ -4477,6 +5011,20 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.position = position;
     self.duration = duration;
     self.positionAnchorAt = now;
+    if (timestamp && !outOfOrderTimestamp &&
+        (!self.lastNowPlayingTimestamp ||
+         [timestamp compare:self.lastNowPlayingTimestamp] != NSOrderedAscending)) {
+        self.lastNowPlayingTimestamp = timestamp;
+    }
+    if (self.seekRequestedAt && timestamp && self.playing) {
+        NSTimeInterval age = [[NSDate date] timeIntervalSinceDate:self.seekRequestedAt];
+        if (age < 3.0) {
+            Log(@"seek clock sample age=%.2f elapsed=%.3f reported=%.3f local=%.3f",
+                age, elapsed, position, [self interpolatedPosition]);
+        } else if (!self.awaitingSeekClockCatchup) {
+            self.seekRequestedAt = nil;
+        }
+    }
     if (partSwitch) {
         Log(@"page part switch (%.0fs -> %.0fs); clearing stale lyrics", previousDuration, duration);
         self.pendingPartSwitch = YES;
@@ -4505,7 +5053,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // seek 后系统也会短暂报 0，同样不要在这段时间翻转播放按钮
     BOOL justToggled = self.lastPlayToggleAt > 0 && (now - self.lastPlayToggleAt) < 1.5;
     if (!justToggled && !justSought) {
-        if (rate > 0) {
+        if (systemPaused) {
+            // 系统已经报暂停：快照里的倍速再是旧值也不能显示播放中
+            self.playing = NO;
+        } else if (rate > 0) {
             self.playing = YES;
         } else if (rateDropped) {
             // 刚掉到 0：先信系统的暂停状态，页面状态随后再兜底
@@ -4576,6 +5127,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.externalClockOffset = 0;
         self.lastExternalClockCalibrationAt = 0;
         self.musicClockStableSamples = 0;
+        self.awaitingSeekClockCatchup = NO;
     }
     if (title.length) {
         BOOL titleChanged = ![title isEqualToString:self.titleText];
@@ -4779,8 +5331,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self refreshLyricsSourcesSettingsView];
     [self refreshMenuStates];
     if (!self.lyricsTrackKey.length) return;
-    [self.lyricsFailures removeObjectForKey:self.lyricsTrackKey];
-    [self.lyricsCache removeObjectForKey:self.lyricsTrackKey];
+    [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
+    [self.lyricsCache removeObjectForKey:self.lyricsCacheIdentity];
     self.lyricsGeneration += 1;
     NSUInteger generation = self.lyricsGeneration;
     self.lyricsLoading = YES;
@@ -4877,6 +5429,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         // 分集切换后强制重新评估一次：即使页面回传的标题没变（例如误判），
         // 也把上一首的歌词按缓存恢复，避免歌词一直空着
         self.lyricsTrackKey = nil;
+        self.lyricsCacheIdentity = nil;
         self.lyricsKeyTitle = nil;
         self.lyricsKeyArtist = nil;
         self.lyricsOffsetDirty = YES;
@@ -4900,19 +5453,20 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 - (void)lyricsTrackDidChangeIfNeeded {
     NSString *title = [self lyricsTitle];
     NSString *artist = self.artistText;
-    // 每轮 poll 都会走到这里：标题/歌手没变时直接返回，不重复拼 key（含 trim + lowercase）
-    if (!title.length && !self.lyricsTrackKey.length) return;
+    NSString *key = LyricsTrackKey(artist, title);
+    NSString *cacheKey = LyricsCacheKey(artist, title, self.duration);
+    // Duration is part of cache identity: the same title/artist can refer to
+    // a different recording even when the visible metadata did not change.
     if (self.lyricsTrackKey.length &&
         LyricsStringsEqual(self.lyricsKeyTitle, title) &&
-        LyricsStringsEqual(self.lyricsKeyArtist, artist)) {
+        LyricsStringsEqual(self.lyricsKeyArtist, artist) &&
+        LyricsStringsEqual(self.lyricsCacheIdentity, cacheKey)) {
         return;
     }
-    NSString *key = LyricsTrackKey(artist, title);
     self.lyricsKeyTitle = title;
     self.lyricsKeyArtist = artist;
-    if (key == self.lyricsTrackKey || [key isEqualToString:self.lyricsTrackKey]) return;
-
     self.lyricsTrackKey = key;
+    self.lyricsCacheIdentity = cacheKey;
     self.lyricsOffsetDirty = YES;
     self.lyricsGeneration += 1;
 
@@ -4931,14 +5485,14 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     NSUInteger generation = self.lyricsGeneration;
 
     BOOL hadLines = self.lyricsLines.count > 0;
-    NSArray<LyricsLine *> *cached = key.length ? [self.lyricsCache objectForKey:key] : nil;
+    NSArray<LyricsLine *> *cached = cacheKey.length ? [self.lyricsCache objectForKey:cacheKey] : nil;
     self.lyricsLines = cached;
 
-    NSNumber *failedAt = key.length ? self.lyricsFailures[key] : nil;
+    NSNumber *failedAt = cacheKey.length ? self.lyricsFailures[cacheKey] : nil;
     BOOL recentlyFailed = failedAt &&
         [NSDate timeIntervalSinceReferenceDate] - failedAt.doubleValue < 600;
     // 加载中也保留面板的歌词区，避免歌词到达时面板高度突然跳一截
-    self.lyricsLoading = key.length > 0 && cached.count == 0 && !recentlyFailed;
+    self.lyricsLoading = cacheKey.length > 0 && cached.count == 0 && !recentlyFailed;
 
     if (hadLines || cached.count) {
         [self syncBarIdentifiersRePresenting:YES];
@@ -4961,6 +5515,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 - (void)clearLyricsStateRePresenting:(BOOL)rePresent {
     self.lyricsGeneration += 1;
     self.lyricsTrackKey = nil;
+    self.lyricsCacheIdentity = nil;
     self.lyricsOffsetDirty = YES;
     self.lyricsLoading = NO;
     BOOL hadLines = self.lyricsLines.count > 0;
@@ -4972,9 +5527,9 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
 - (void)applyLyricsLines:(NSArray<LyricsLine *> *)lines source:(NSString *)source {
     if (!lines.count) return;
-    if (self.lyricsTrackKey.length) {
-        [self.lyricsCache setObject:lines forKey:self.lyricsTrackKey];
-        [self.lyricsFailures removeObjectForKey:self.lyricsTrackKey];
+    if (self.lyricsCacheIdentity.length) {
+        [self.lyricsCache setObject:lines forKey:self.lyricsCacheIdentity];
+        [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
     }
     self.lyricsLoading = NO;
     BOOL hadLines = self.lyricsLines.count > 0;
@@ -5122,8 +5677,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
     [self storeManualLyricsQuery:field.stringValue];
-    [self.lyricsFailures removeObjectForKey:self.lyricsTrackKey];
-    [self.lyricsCache removeObjectForKey:self.lyricsTrackKey];
+    [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
+    [self.lyricsCache removeObjectForKey:self.lyricsCacheIdentity];
     self.lyricsGeneration += 1;
     NSUInteger generation = self.lyricsGeneration;
     // 先收起旧歌词，面板会显示「正在查找歌词…」而不是继续展示错误的匹配
@@ -5655,9 +6210,9 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 }
 
 - (void)markLyricsLookupFailed {
-    if (self.lyricsTrackKey.length) {
+    if (self.lyricsCacheIdentity.length) {
         if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
-        self.lyricsFailures[self.lyricsTrackKey] = @([NSDate timeIntervalSinceReferenceDate]);
+        self.lyricsFailures[self.lyricsCacheIdentity] = @([NSDate timeIntervalSinceReferenceDate]);
     }
     self.lyricsLoading = NO;
     [self updateLyricsDisplay];
@@ -6586,6 +7141,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     self.position = target;
     self.seekTarget = target;
     self.lastSeekAt = [NSDate timeIntervalSinceReferenceDate];
+    self.awaitingSeekClockCatchup = YES;
+    self.seekClockCatchupSamples = 0;
+    self.hasPendingBackwardPosition = NO;
+    self.seekRequestedAt = [NSDate date];
     self.positionAnchorAt = self.lastSeekAt;
     // seek 后旧偏差作废，重新密集校准几次再退避
     self.musicClockStableSamples = 0;
@@ -7056,8 +7615,12 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             if (!usePagePlaying && !self.popover.isShown) {
                 self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 10.0);
             }
+            // 当前标签页没有视频，但系统仍说在播放：可能只是切到了别的标签页，
+            // 也可能是一场已经关掉的僵尸会话。查一遍所有标签页再下结论
+            [self verifyNowPlayingSessionAgainstPageForce:NO];
             return;
         }
+        self.pageMissingProbeCount = 0;
         BOOL changed = [self applyPageStateResult:result usePagePlaying:usePagePlaying];
         if (usePagePlaying) {
             // 暂停探测没有变化就逐次退避，最多 30 秒；有变化立即恢复 5 秒
@@ -7068,6 +7631,54 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             // 连续没有倍速变化：2 → 3 → 4.5 → … → 10 秒，用户操作后立即回到 2 秒
             self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 10.0);
         }
+    }];
+}
+
+// 校验系统 Now Playing 是否是一场僵尸会话：浏览器关闭标签后可能不清理会话，
+// 时间轴冻结却仍报“播放中”。这类会话在目标浏览器的所有标签页里都已经没有任何媒体。
+// 只在浏览器前台、熄屏唤醒、应用/浏览器重新激活时校验，不新增后台轮询
+- (void)verifyNowPlayingSessionAgainstPageForce:(BOOL)force {
+    if (!self.hasMedia || self.pageProbeInFlight) return;
+    if (![self browserMediaSource]) return;
+    NSString *bundleID = [self pageControlBundleID];
+    if (!bundleID.length || ![self appIsRunningWithBundleID:bundleID]) return;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // 连续两次判断才会清理，强制校验之间也留出最小间隔，避免重复触发
+    if (now - self.lastPageProbeAt < (force ? 2.0 : 8.0)) return;
+    if (!force && ![self pageControlIsFrontmost]) return;
+    self.lastPageProbeAt = now;
+    self.pageProbeInFlight = YES;
+    NSString *key = self.currentSessionKey;
+    [self runBrowserJS:PageMediaScanJS() allTabs:YES userInitiated:NO completion:^(NSString *result) {
+        self.pageProbeInFlight = NO;
+        // JS 通道不可用：判断不了，别乱清
+        if (!result) {
+            self.pageMissingProbeCount = 0;
+            return;
+        }
+        // 结果回来前会话已经变化：这次结论作废
+        if (!self.hasMedia || !key.length || ![key isEqualToString:self.currentSessionKey ?: @""]) {
+            self.pageMissingProbeCount = 0;
+            return;
+        }
+        BOOL none = [result isEqualToString:@"none"];
+        self.pageMissingProbeCount = none ? self.pageMissingProbeCount + 1 : 0;
+        if (self.pageMissingProbeCount < 2) {
+            // 唤醒/激活时的强制校验通常只跑一遍：补一次确认再下结论
+            if (none && force) {
+                // 间隔要大于上面的最小强制间隔，否则这次补验会被直接挡掉
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [self verifyNowPlayingSessionAgainstPageForce:YES];
+                });
+            }
+            return;
+        }
+        self.pageMissingProbeCount = 0;
+        Log(@"stale now playing session: no media in %@ (\"%@\")",
+            bundleID, self.titleText ?: @"");
+        self.staleSessionKey = self.currentSessionKey;
+        [self poll];
     }];
 }
 
@@ -7353,6 +7964,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     Log(@"app became active (minimized=%d presented=%d)", self.userCollapsed, self.presented);
     // 应用被激活说明显示器已经点亮：兜底恢复熄屏时停掉的轮询
     [self resumeAfterDisplayWake];
+    // 熄屏期间视频可能已经被关掉：打开面板前先校验一次僵尸会话
+    [self verifyNowPlayingSessionAgainstPageForce:YES];
     self.pausedProbeInterval = 5.0;
     self.pageSyncInterval = 2.0;
     // 前后台切换后系统可能隐藏关闭箱，重新声明一次
@@ -7374,6 +7987,26 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    if (self.projectBridgeWatcher) {
+        dispatch_source_cancel(self.projectBridgeWatcher);
+        self.projectBridgeWatcher = nil;
+    }
+    if (self.hasMedia && self.currentMediaKey.length) {
+        NSMutableDictionary *saved = [@{
+            @"mediaKey": self.currentMediaKey,
+            @"position": @([self interpolatedPosition]),
+            @"rate": @(self.mediaPlaybackRate > 0 ? self.mediaPlaybackRate : 1.0),
+            @"playing": @(self.playing),
+            @"savedAt": [NSDate date],
+        } mutableCopy];
+        if (self.lastNowPlayingTimestamp) {
+            saved[@"systemTimestamp"] = self.lastNowPlayingTimestamp;
+        }
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:saved forKey:@"LastNowPlayingPosition"];
+        [defaults synchronize];
+        Log(@"saved local media position for short restart");
+    }
     if (self.notificationsActive) {
         MRUnregisterNotificationsFn unregisterFn =
             (MRUnregisterNotificationsFn)MediaRemoteSymbol("MRMediaRemoteUnregisterForNowPlayingNotifications");
