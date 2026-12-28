@@ -44,6 +44,8 @@ clang -arch x86_64 -arch arm64 \
     -fobjc-arc -mmacosx-version-min=11.0 \
     -framework Cocoa \
     -framework QuartzCore \
+    -framework CoreText \
+    -lz \
     -o "$CONTENTS/MacOS/$APP_NAME" main.m
 
 if security find-identity -v -p codesigning 2>/dev/null | grep -qF "\"$IDENTITY\""; then
@@ -62,8 +64,21 @@ mv "$STAGE" "$APP"
 echo "built: $PWD/$APP"
 
 if [[ "${1:-}" == "--restart" ]]; then
+    # 旧进程没退完就 open 会撞上 LSMultipleInstancesProhibited / 单实例自退，
+    # 随后旧进程退出导致守护进程消失。先等旧实例退出，超时才强杀并确认消失。
     pkill -x "$APP_NAME" 2>/dev/null || true
-    sleep 0.5
+    for _ in $(seq 1 50); do
+        if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then break; fi
+        sleep 0.1
+    done
+    if pgrep -x "$APP_NAME" >/dev/null 2>&1; then
+        echo "old instance did not exit within 5s; killing" >&2
+        pkill -9 -x "$APP_NAME" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            if ! pgrep -x "$APP_NAME" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+        done
+    fi
     open "$APP"
     echo "restarted"
 fi

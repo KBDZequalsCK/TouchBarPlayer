@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <ImageIO/ImageIO.h>
@@ -8,6 +9,10 @@
 #import <fcntl.h>
 #import <string.h>
 #import <float.h>
+#import <signal.h>
+#import <errno.h>
+#import <stdatomic.h>
+#include <zlib.h>
 
 typedef void (^MRNowPlayingInfoBlock)(CFDictionaryRef information);
 typedef void (*MRGetNowPlayingInfoFn)(dispatch_queue_t queue, MRNowPlayingInfoBlock block);
@@ -59,8 +64,10 @@ static void Log(NSString *format, ...) {
     va_end(args);
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], message];
     FILE *fp = LogHandle();
-    if (!fp) return;
-    fputs(line.UTF8String, fp);
+    // 含孤立 UTF-16 代理项时 UTF8String 会返回 NULL，fputs(NULL) 直接崩溃；用有损转换兜底
+    NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    if (!fp || !bytes.length) return;
+    fwrite(bytes.bytes, 1, bytes.length, fp);
     fflush(fp);
 }
 
@@ -312,7 +319,7 @@ static NSString *PagePartTitleJS(void) {
 // 在页面中挑选最可能是"正在播放"的 video（含同源 iframe），返回 "倍速|播放状态|站点|页面标题"
 static NSString *PickerJS(NSString *action) {
     return [NSString stringWithFormat:
-        @"(function(){%@%@var v=pick();if(!v)return 'none';%@;"
+        @"(function(){%@%@var v=pick();if(!v)return 'none';try{%@}catch(e){return 'none';}"
          "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'+pageTitle();})()",
         PickerScannerJS(), PageTitleJS(), action];
 }
@@ -349,31 +356,39 @@ static NSUInteger ArtworkFingerprint(NSData *data) {
 }
 
 // Now Playing 会话快照：同一场会话（包括冻结的僵尸会话）每次轮询完全一致；
-// 换集、暂停、seek、重新播放都会让快照变化，据此区分“同一场僵尸会话”和真实的新会话
+// 换集、暂停、seek、重新播放都会让快照变化，据此区分“同一场僵尸会话”和真实的新会话。
+// 网页媒体可能没有标题：只要有标识或时长就生成键，避免无标题会话无法参与僵尸清理。
 static NSString *NowPlayingSessionKey(NSDictionary *dict) {
-    if (!dict) return nil;
-    NSString *title = dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
-    if (!title.length) return nil;
+    if (![dict isKindOfClass:[NSDictionary class]] || !dict.count) return nil;
+    NSString *title = [dict[@"kMRMediaRemoteNowPlayingInfoTitle"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoTitle"] : nil;
+    double duration = [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue];
+    NSString *uid = [dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] : @"";
+    NSString *cid = [dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] : @"";
+    if (!title.length && !uid.length && !cid.length && duration <= 0) return nil;
     return [NSString stringWithFormat:@"%@|%@|%@|%.3f|%.3f|%.6f|%@",
-            title,
-            dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] ?: @"",
-            dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] ?: @"",
-            [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue],
+            title ?: @"", uid, cid, duration,
             [dict[@"kMRMediaRemoteNowPlayingInfoElapsedTime"] doubleValue],
             [dict[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"] doubleValue],
             dict[@"kMRMediaRemoteNowPlayingInfoTimestamp"] ?: @""];
 }
 
 static NSString *NowPlayingMediaKey(NSDictionary *dict) {
-    if (!dict) return nil;
-    NSString *title = dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
-    if (!title.length) return nil;
+    if (![dict isKindOfClass:[NSDictionary class]] || !dict.count) return nil;
+    NSString *title = [dict[@"kMRMediaRemoteNowPlayingInfoTitle"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoTitle"] : nil;
+    double duration = [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue];
+    NSString *uid = [dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] : @"";
+    NSString *cid = [dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] : @"";
+    if (!title.length && !uid.length && !cid.length && duration <= 0) return nil;
+    NSString *artist = [dict[@"kMRMediaRemoteNowPlayingInfoArtist"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoArtist"] : nil;
     return [NSString stringWithFormat:@"%@|%@|%@|%.3f|%@",
-            title,
-            dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] ?: @"",
-            dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] ?: @"",
-            [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue],
-            dict[@"kMRMediaRemoteNowPlayingInfoArtist"] ?: @""];
+            title ?: @"", uid, cid, duration, artist ?: @""];
 }
 
 // 面板只显示 64×64（2x 屏幕需要 128px），缩到 160px 足够清晰：
@@ -409,6 +424,137 @@ static NSURLSession *NetworkSession(void) {
         session = [NSURLSession sessionWithConfiguration:config];
     });
     return session;
+}
+
+// 歌词下载专用会话：边下边限长（超 2MB 立即取消），6 路并发后台回调避免慢源解析阻塞其他源
+static const NSUInteger kLyricsMaxResponseBytes = 2 * 1024 * 1024;
+
+// 每个歌词查找任务共享的原子标志：后台回调写、汇总 finish 读，不跨线程碰 self 的可变状态
+@interface LyricsLookupState : NSObject
+@property (atomic, assign) BOOL hadNetworkError;
+@end
+@implementation LyricsLookupState
+@end
+
+@interface LyricsTaskContext : NSObject
+@property (nonatomic, strong) NSMutableData *data;
+@property (nonatomic, weak) NSURLSessionTask *task;
+@property (nonatomic, copy) void (^finish)(NSData *data, NSInteger status, NSError *error, BOOL tooLarge);
+@end
+@implementation LyricsTaskContext
+@end
+
+@interface LyricsSessionDelegate : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, LyricsTaskContext *> *contexts;
+@end
+
+@implementation LyricsSessionDelegate
+
+- (instancetype)init {
+    self = [super init];
+    if (self) _contexts = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (void)registerContext:(LyricsTaskContext *)context {
+    @synchronized (self) {
+        self.contexts[@(context.task.taskIdentifier)] = context;
+    }
+}
+
+- (void)finishTask:(NSURLSessionTask *)task error:(NSError *)error tooLarge:(BOOL)tooLarge {
+    LyricsTaskContext *context = nil;
+    @synchronized (self) {
+        context = self.contexts[@(task.taskIdentifier)];
+        if (context) [self.contexts removeObjectForKey:@(task.taskIdentifier)];
+    }
+    if (!context || !context.finish) return;
+    NSInteger status = [task.response isKindOfClass:[NSHTTPURLResponse class]]
+        ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
+    void (^finish)(NSData *, NSInteger, NSError *, BOOL) = context.finish;
+    context.finish = nil;
+    NSData *data = context.data;
+    context.data = nil;
+    finish(data, status, error, tooLarge);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition disposition))completionHandler {
+    if (response.expectedContentLength != NSURLResponseUnknownLength &&
+        response.expectedContentLength > (int64_t)kLyricsMaxResponseBytes) {
+        [self finishTask:dataTask error:nil tooLarge:YES];
+        [dataTask cancel];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    BOOL exceeded = NO;
+    @synchronized (self) {
+        LyricsTaskContext *context = self.contexts[@(dataTask.taskIdentifier)];
+        if (!context) return;
+        [context.data appendData:data];
+        exceeded = context.data.length > kLyricsMaxResponseBytes;
+    }
+    if (exceeded) {
+        [self finishTask:dataTask error:nil tooLarge:YES];
+        [dataTask cancel];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    [self finishTask:task error:error tooLarge:NO];
+}
+
+- (void)cancelAllTasks {
+    NSArray<NSURLSessionTask *> *tasks = nil;
+    @synchronized (self) {
+        NSMutableArray<NSURLSessionTask *> *list = [NSMutableArray array];
+        for (LyricsTaskContext *context in self.contexts.allValues) {
+            if (context.task) [list addObject:context.task];
+        }
+        tasks = list;
+    }
+    // cancel 在锁外执行；NSURLSession 随后会在 didCompleteWithError 里清理 context 并释放回调块
+    for (NSURLSessionTask *task in tasks) [task cancel];
+}
+
+@end
+
+static LyricsSessionDelegate *LyricsSessionDelegateInstance(void) {
+    static LyricsSessionDelegate *delegate;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        delegate = [[LyricsSessionDelegate alloc] init];
+    });
+    return delegate;
+}
+
+static NSURLSession *LyricsSession(void) {
+    static NSURLSession *session;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForRequest = 12.0;
+        config.timeoutIntervalForResource = 30.0;
+        config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        NSOperationQueue *queue = [[NSOperationQueue alloc] init];
+        queue.maxConcurrentOperationCount = 6;
+        session = [NSURLSession sessionWithConfiguration:config
+                                                 delegate:LyricsSessionDelegateInstance()
+                                             delegateQueue:queue];
+    });
+    return session;
+}
+
+static void LyricsSessionCancelAllTasks(void) {
+    [LyricsSessionDelegateInstance() cancelAllTasks];
 }
 
 // 倍速循环动作；skipPaused 用于全标签页模式，先跳过暂停视频，避免改到别的标签
@@ -453,20 +599,21 @@ static NSString *PageStateJS(void) {
         PickerScannerJS(), PageTitleJS(), PagePartTitleJS()];
 }
 
-// 判断标签页里是否还有媒体：有 video 元素或正在播放的 audio 元素都算。
-// 常见视频嵌入 iframe 也算，避免把跨域播放误判成“页面里没有媒体”。
-// 返回 "media" 或 "none"，用来识别系统残留的僵尸 Now Playing 会话。
+// 判断标签页是否还有媒体：有来源的 video 或存在的 audio 元素都算（暂停的音乐会话同样有效），
+// 同源 iframe 递归查找，跨域播放器白名单也算。返回 "media" 或 "none"。
 static NSString *PageMediaScanJS(void) {
     return @"(function(){"
-        "function mediaIn(doc){"
+        "function mediaIn(doc,depth){"
+        "if(!doc||depth>4)return false;"
         "try{if(doc.querySelector('video'))return true;"
-        "var as=doc.querySelectorAll('audio');for(var i=0;i<as.length;i++){if(!as[i].paused)return true;}}catch(e){}"
+        "if(doc.querySelector('audio'))return true;}catch(e){}"
+        "try{var fs=doc.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
+        "try{if(fs[j].contentDocument&&mediaIn(fs[j].contentDocument,depth+1))return true;}catch(e){}}}catch(e){}"
         "return false;}"
-        "try{var fs=document.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
-        "try{if(fs[j].contentDocument&&mediaIn(fs[j].contentDocument))return 'media';}catch(e){}"
+        "try{if(mediaIn(document,0))return 'media';"
+        "var fs=document.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
         "try{var src=(fs[j].src||'').toLowerCase();"
-        "if(/youtube(-nocookie)?\\.com\\/embed|player\\.vimeo\\.com|player\\.bilibili\\.com|player\\.twitch\\.tv|open\\.spotify\\.com\\/embed|w\\.soundcloud\\.com\\/player|v\\.qq\\.com|player\\.youku\\.com|music\\.163\\.com/.test(src))return 'media';}catch(e){}}}catch(e){}"
-        "if(mediaIn(document))return 'media';"
+        "if(/youtube(-nocookie)?\\.com\\/embed|player\\.vimeo\\.com|player\\.bilibili\\.com|player\\.twitch\\.tv|open\\.spotify\\.com\\/embed|w\\.soundcloud\\.com\\/player|v\\.qq\\.com|player\\.youku\\.com|music\\.163\\.com|y\\.qq\\.com|kuwo\\.cn|kugou\\.com/.test(src))return 'media';}catch(e){}}}catch(e){}"
         "return 'none';})()";
 }
 
@@ -523,12 +670,12 @@ static NSString *EpisodeJS(BOOL forward) {
          "n=n.parentElement;d++;}return null;}"
          "function matches(label){for(var i=0;i<exact.length;i++){if(label===exact[i])return true;}"
          "for(var j=0;j<phrases.length;j++){if(label.indexOf(phrases[j])>=0)return true;}return false;}"
-         "var best=null,bestScore=0,fallback=null;"
+         "var best=null,bestScore=0;"
          "for(var k=0;k<docs.length;k++){var doc=docs[k],win=doc.defaultView||window;"
          "for(var i=0;i<sels.length;i++){var list;"
          "try{list=doc.querySelectorAll(sels[i]);}catch(e){continue;}"
          "for(var m=0;m<list.length;m++){var el=list[m];"
-         "if(disabled(el))continue;if(!fallback)fallback=el;"
+         "if(disabled(el))continue;"
          "var r=visible(el,win);if(!r)continue;"
          "var score=r.width*r.height+(inPlayer(el,doc,win)?10000000:0);"
          "if(score>bestScore){bestScore=score;best=el;}}}}"
@@ -545,7 +692,6 @@ static NSString *EpisodeJS(BOOL forward) {
          "if(!label||label.length>64)continue;if(!matches(label))continue;"
          "var sc=rr.width*rr.height+20000000;"
          "if(sc>bestScore){bestScore=sc;best=el2;}}}}"
-         "if(!best)best=fallback;"
          "if(best){best.click();return 'clicked';}"
          "return 'none';})()",
         siteSelectors, exactWords, phraseWords];
@@ -948,10 +1094,11 @@ static NSArray<LyricsLine *> *ParseSyncedLyrics(NSString *content) {
     if ([content hasPrefix:@"\uFEFF"]) content = [content substringFromIndex:1];
     NSMutableArray<LyricsLine *> *lines = [NSMutableArray array];
     __block double offset = 0;
+    BOOL simplify = LyricsSimplifyEnabled();
     [content enumerateLinesUsingBlock:^(NSString *line, BOOL *stop) {
         (void)stop;
         // 先转换再解析，保证逐词标签的字符位置和显示文本一致
-        if (LyricsSimplifyEnabled()) line = LyricsSimplifiedText(line);
+        if (simplify) line = LyricsSimplifiedText(line);
         NSRange whole = NSMakeRange(0, line.length);
         NSTextCheckingResult *offsetMatch = [LyricsOffsetRegex() firstMatchInString:line options:0 range:whole];
         if (offsetMatch) {
@@ -1034,7 +1181,9 @@ static NSArray<LyricsLine *> *LyricsParseWordTimedContent(NSString *content,
                                                           BOOL accumulateTagDuration) {
     if (!content.length) return nil;
     if ([content hasPrefix:@"\uFEFF"]) content = [content substringFromIndex:1];
-    if (LyricsSimplifyEnabled()) content = LyricsSimplifiedText(content);
+    // 一次解析只读一次开关，避免重复访问 NSUserDefaults
+    BOOL simplify = LyricsSimplifyEnabled();
+    if (simplify) content = LyricsSimplifiedText(content);
     NSArray<NSTextCheckingResult *> *headers = LyricsWordLineHeaders(content);
     if (!headers.count) return nil;
     NSRegularExpression *tagRegex = [NSRegularExpression regularExpressionWithPattern:tagPattern
@@ -1406,6 +1555,50 @@ static NSData *LyricsDataFromHexString(NSString *hex) {
     return count == 0 && data.length ? data : nil;
 }
 
+// 原始 deflate（去掉 2 字节 zlib 头之后）流式解压，超过 maxOutput 立即中止，防止压缩炸弹耗尽内存
+static NSData *LyricsInflateRawBounded(NSData *body, NSUInteger maxOutput) {
+    if (!body.length || maxOutput == 0) return nil;
+    const uint8_t *bytes = body.bytes;
+    NSUInteger length = body.length;
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) return nil;
+    NSMutableData *output = [NSMutableData data];
+    uint8_t buffer[65536];
+    NSUInteger offset = 0;
+    int status = Z_OK;
+    while (status == Z_OK || status == Z_BUF_ERROR) {
+        if (stream.avail_in == 0) {
+            if (offset >= length) break;
+            NSUInteger remaining = length - offset;
+            NSUInteger chunk = MIN(remaining, (NSUInteger)32768);
+            stream.next_in = (Bytef *)(bytes + offset);
+            stream.avail_in = (uInt)chunk;
+            offset += chunk;
+        }
+        stream.next_out = buffer;
+        stream.avail_out = (uInt)sizeof(buffer);
+        uInt beforeOut = stream.avail_out;
+        status = inflate(&stream, Z_NO_FLUSH);
+        NSUInteger produced = beforeOut - stream.avail_out;
+        if (produced > 0) {
+            if (output.length + produced > maxOutput) {
+                inflateEnd(&stream);
+                return nil;
+            }
+            [output appendBytes:buffer length:produced];
+        }
+        if (status == Z_STREAM_END) {
+            inflateEnd(&stream);
+            return output.length ? output : nil;
+        }
+        if (status != Z_OK && status != Z_BUF_ERROR) break;
+        if (produced == 0 && stream.avail_in == 0 && offset >= length) break;
+    }
+    inflateEnd(&stream);
+    return nil;
+}
+
 // QQ QRC 密文 -> XML/QRC 文本
 static NSString *LyricsQRCContentFromEncryptedHex(NSString *hex) {
     NSData *encrypted = LyricsDataFromHexString(hex);
@@ -1425,7 +1618,7 @@ static NSString *LyricsQRCContentFromEncryptedHex(NSString *hex) {
     }
     if (decrypted.length <= 2) return nil;
     NSData *body = [decrypted subdataWithRange:NSMakeRange(2, decrypted.length - 2)];
-    NSData *inflated = [body decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    NSData *inflated = LyricsInflateRawBounded(body, 16 * 1024 * 1024);
     if (!inflated.length) return nil;
     return [[NSString alloc] initWithData:inflated encoding:NSUTF8StringEncoding];
 }
@@ -1443,7 +1636,7 @@ static NSString *LyricsKRCContentFromData(NSData *data) {
     for (NSUInteger i = 4; i < data.length; i++) dst[i - 4] = (uint8_t)(bytes[i] ^ key[(i - 4) & 15]);
     if (decrypted.length <= 2) return nil;
     NSData *body = [decrypted subdataWithRange:NSMakeRange(2, decrypted.length - 2)];
-    NSData *inflated = [body decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmZlib error:nil];
+    NSData *inflated = LyricsInflateRawBounded(body, 16 * 1024 * 1024);
     if (!inflated.length) return nil;
     return [[NSString alloc] initWithData:inflated encoding:NSUTF8StringEncoding];
 }
@@ -1929,15 +2122,44 @@ static NSArray<NSNumber *> *LyricsCharacterTimes(LyricsLine *line, double span) 
     return times;
 }
 
-// 每个字符边界在排版后的横向位置（按前缀宽度量，避免比例字体错位）
+// 每个字符边界的横向位置：用 CoreText 一次排版后按索引取偏移，O(N) 完成；
+// 组合字符（emoji 代理对）内部位置沿用簇起点宽度，不产生假字形宽度跳变。
 static NSArray<NSNumber *> *LyricsCharacterWidths(NSString *text, NSDictionary *attributes) {
     NSUInteger length = text.length;
+    if (!length) return @[@0];
     NSMutableArray<NSNumber *> *widths = [NSMutableArray arrayWithCapacity:length + 1];
-    for (NSUInteger i = 0; i <= length; i++) {
-        NSString *prefix = [text substringToIndex:i];
-        [widths addObject:@([prefix sizeWithAttributes:attributes].width)];
+    for (NSUInteger i = 0; i <= length; i++) [widths addObject:@0];
+
+    CFAttributedStringRef attrString =
+        CFAttributedStringCreate(NULL, (__bridge CFStringRef)text, (__bridge CFDictionaryRef)attributes);
+    CTLineRef ctLine = attrString ? CTLineCreateWithAttributedString(attrString) : NULL;
+    if (attrString) CFRelease(attrString);
+    if (!ctLine) {
+        CGFloat total = [text sizeWithAttributes:attributes].width;
+        for (NSUInteger i = 0; i <= length; i++) {
+            widths[i] = @(total * (double)i / (double)length);
+        }
+        return widths;
     }
-    if (length) widths[length] = @([text sizeWithAttributes:attributes].width);
+
+    CGFloat lastX = 0;
+    NSRange cursor = NSMakeRange(0, 0);
+    while (cursor.location < length) {
+        cursor = [text rangeOfComposedCharacterSequenceAtIndex:cursor.location];
+        NSUInteger start = MIN(cursor.location, length);
+        CGFloat x = (CGFloat)CTLineGetOffsetForStringIndex(ctLine, (CFIndex)start, NULL);
+        if (x >= lastX) lastX = x;
+        widths[start] = @(lastX);
+        // 代理对/组合序列内部下标填同一宽度（单调不减），末尾边界由下一轮或行尾赋值
+        for (NSUInteger k = start + 1; k < NSMaxRange(cursor) && k < length; k++) {
+            widths[k] = @(lastX);
+        }
+        cursor.location = NSMaxRange(cursor);
+        cursor.length = 0;
+    }
+    CGFloat endX = (CGFloat)CTLineGetOffsetForStringIndex(ctLine, (CFIndex)length, NULL);
+    widths[length] = @(MAX(lastX, endX));
+    CFRelease(ctLine);
     return widths;
 }
 
@@ -2048,6 +2270,8 @@ static double LyricsWidthAtTime(NSArray<NSNumber *> *times, NSArray<NSNumber *> 
     self = [super initWithFrame:frameRect];
     if (self) {
         self.wantsLayer = YES;
+        // 防止降到 10pt 仍超宽的长歌词向两侧溢出压到相邻控件
+        self.layer.masksToBounds = YES;
         _sungView = [[LyricsSungView alloc] initWithFrame:NSZeroRect];
         _sungView.wantsLayer = YES;
         _sungView.hidden = YES;
@@ -2181,7 +2405,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
     if (!text.length || rect.size.width <= 0 || rect.size.height <= 0) {
         self.sungView.hidden = YES;
         self.sungView.text = @"";
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         self.progressMask.bounds = CGRectZero;
+        [CATransaction commit];
         self.needsDisplay = YES;
         return;
     }
@@ -2203,7 +2430,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
     self.sungView.text = text;
     self.sungView.frame = NSMakeRect(self.textPoint.x, self.textPoint.y, textSize.width, textSize.height);
     self.sungView.hidden = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.progressMask.bounds = CGRectMake(0, 0, 0, textSize.height);
+    [CATransaction commit];
     self.charWidths = LyricsCharacterWidths(text, @{NSFontAttributeName: font});
     self.charTimes = LyricsCharacterTimes(line, self.lineSpan);
     self.needsDisplay = YES;
@@ -2400,7 +2630,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 - (void)showStaticProgressAtElapsed:(double)elapsed position:(double)position rate:(double)rate {
     [self.progressMask removeAnimationForKey:@"sweep"];
     double width = LyricsWidthAtTime(self.charTimes, self.charWidths, elapsed);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.progressMask.bounds = CGRectMake(0, 0, width, self.textSize.height);
+    [CATransaction commit];
     self.anchorLyricTime = position;
     self.anchorWallTime = CACurrentMediaTime();
     self.anchorRate = rate > 0 ? rate : 1.0;
@@ -2419,15 +2652,20 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
     CGFloat startWidth = (CGFloat)LyricsWidthAtTime(self.charTimes, self.charWidths, clamped);
     double remaining = span - clamped;
 
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     if (remaining <= 0.01 || totalWidth - startWidth < 0.5) {
         self.progressMask.bounds = CGRectMake(0, 0, totalWidth, self.textSize.height);
-        self.anchorLyricTime = self.currentLine.time + span;
+        // 句间空档锚点跟随真实 position（不截断到行尾），否则 expected 落后触发每 tick 重装
+        self.anchorLyricTime = self.currentLine.time + elapsed;
         self.anchorWallTime = CACurrentMediaTime();
         self.anchorRate = rateClamped;
+        [CATransaction commit];
         return;
     }
 
     self.progressMask.bounds = CGRectMake(0, 0, startWidth, self.textSize.height);
+    [CATransaction commit];
     NSMutableArray<NSNumber *> *keyTimes = [NSMutableArray arrayWithObject:@0];
     NSMutableArray<NSNumber *> *values = [NSMutableArray arrayWithObject:@(startWidth)];
     for (NSUInteger i = 0; i < self.charTimes.count && i < self.charWidths.count; i++) {
@@ -2439,8 +2677,11 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
         [values addObject:@(self.charWidths[i].doubleValue)];
     }
     if (keyTimes.count < 2) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         self.progressMask.bounds = CGRectMake(0, 0, totalWidth, self.textSize.height);
-        self.anchorLyricTime = self.currentLine.time + span;
+        [CATransaction commit];
+        self.anchorLyricTime = self.currentLine.time + elapsed;
         self.anchorWallTime = CACurrentMediaTime();
         self.anchorRate = rateClamped;
         return;
@@ -2511,7 +2752,10 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
     self.scrubbing = NO;
     self.sungView.hidden = YES;
     self.sungView.text = @"";
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     self.progressMask.bounds = CGRectZero;
+    [CATransaction commit];
     self.needsDisplay = YES;
 }
 
@@ -2565,6 +2809,7 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSTouchBarDelegate, NSMenuDelegate, NSPopoverDelegate>
 @property (nonatomic, strong) NSTouchBar *bar;
 @property (nonatomic, strong) NSCustomTouchBarItem *controlStripItem;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSCustomTouchBarItem *> *touchBarItems;
 @property (nonatomic, strong) NSButton *playButton;
 @property (nonatomic, strong) NSButton *speedButton;
 @property (nonatomic, strong) NSButton *prevButton;
@@ -2587,17 +2832,23 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, strong) NSButton *popoverSpeedButton;
 @property (nonatomic, strong) NSButton *popoverPrevButton;
 @property (nonatomic, strong) NSButton *popoverNextButton;
+@property (nonatomic, strong) NSButton *popoverBackButton;
+@property (nonatomic, strong) NSButton *popoverForwardButton;
 @property (nonatomic, assign) BOOL popoverPlayingUI;
 @property (nonatomic, assign) BOOL popoverLayoutReady;
 @property (nonatomic, assign) BOOL popoverLyricsAreaShown;
 @property (nonatomic, assign) NSUInteger artworkFingerprint;
 @property (nonatomic, strong) NSImage *artworkImage;
 @property (nonatomic, copy) NSString *artworkIdentifier;
+@property (nonatomic, copy) NSString *lastContentItemIdentifier;
+@property (nonatomic, copy) NSString *lastUniqueIdentifier;
 @property (nonatomic, copy) NSString *fetchedArtworkTitle;
 @property (nonatomic, assign) NSUInteger artworkGeneration;
 @property (nonatomic, assign) NSUInteger artworkDecodeGeneration;
 @property (nonatomic, assign) NSTimeInterval lastArtworkAttemptAt;
 @property (nonatomic, copy) NSString *titleText;
+// titleText 是否来自页面标题兜底：是则允许随页面更新或被新兜底替换，系统给的标题则不覆盖
+@property (nonatomic, assign) BOOL titleIsPageFallback;
 // 网页多 P / 合集里当前播放的分集标题：系统标题是整个合集时，歌词要用它来匹配
 @property (nonatomic, copy) NSString *pagePartTitle;
 // 分集刚切换、还没拿到页面回传的新分集标题：此时旧歌词已撤下，等页面结果再决定
@@ -2618,6 +2869,7 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 // 关闭箱只把控制条最小化到 Control Strip 图标；有媒体或点图标时恢复
 @property (nonatomic, assign) BOOL userCollapsed;
 @property (nonatomic, assign) BOOL dismissingBarInternally;
+@property (nonatomic, assign) BOOL terminating;
 @property (nonatomic, assign) NSTimeInterval lastPresentAt;
 @property (nonatomic, assign) NSInteger missCount;
 @property (nonatomic, assign) BOOL loggedKeys;
@@ -2628,6 +2880,7 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) double position;
 @property (nonatomic, assign) double seekTarget;
 @property (nonatomic, assign) NSTimeInterval lastSeekAt;
+@property (atomic, assign) NSUInteger seekRequestGeneration;
 // MediaRemote may continue returning the pre-seek snapshot for more than one
 // second. Keep the local seek target until the reported clock catches up.
 @property (nonatomic, assign) BOOL awaitingSeekClockCatchup;
@@ -2646,12 +2899,15 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, strong) dispatch_source_t projectBridgeWatcher;
 @property (nonatomic, copy) NSDictionary *projectBridgeState;
 @property (nonatomic, assign) double projectBridgeLastAppliedUpdate;
+// 显示器休眠前的墙钟毫秒：休眠期间进程不会推进播放，唤醒后忽略睡前旧锚点
+@property (nonatomic, assign) double projectBridgeMinUpdatedAt;
 @property (nonatomic, assign) NSTimeInterval lastPlayToggleAt;
 // 触控栏播放键双击：跳到正在播放的页面；双击期间的状态用显式 Play/Pause 还原
 @property (nonatomic, assign) NSUInteger playTapCount;
 @property (nonatomic, assign) NSTimeInterval lastPlayTapAt;
 @property (nonatomic, assign) BOOL playTapInitialPlaying;
 @property (nonatomic, assign) NSTimeInterval lastPageSyncAt;
+@property (atomic, assign) NSUInteger pageGeneration;
 // 页面倍速反读的当前间隔：连续没变化时逐次退避，用户操作后回到 2 秒
 @property (nonatomic, assign) NSTimeInterval pageSyncInterval;
 @property (nonatomic, assign) BOOL pagePlaying;
@@ -2703,6 +2959,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *warnedPermissionKeys;
 // 运行中的应用列表缓存：一次 poll 会多次判断浏览器是否在运行，避免反复遍历
 @property (nonatomic, strong) NSMutableSet<NSString *> *runningBundleIDs;
+// 曾经确认在运行的来源 bundle：避免把从未出现在 GUI 列表的后台 helper 误判成“已退出”
+@property (nonatomic, strong) NSMutableSet<NSString *> *seenRunningSourceBundles;
 @property (nonatomic, assign) NSTimeInterval runningAppsCacheAt;
 // 歌词：按曲目缓存查找结果；失败的曲目 10 分钟内不重复请求
 @property (nonatomic, copy) NSString *artistText;
@@ -2718,7 +2976,8 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 // 手动搜索词：按曲目记忆，覆盖默认的「歌手 + 标题」搜索
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *manualLyricsQueries;
 @property (nonatomic, assign) BOOL lyricsLoading;
-@property (nonatomic, assign) NSUInteger lyricsGeneration;
+// 后台网络回调只读、主线程写入：atomic getter 消除跨线程数据竞争
+@property (atomic, assign) NSUInteger lyricsGeneration;
 // 精确换行的调度令牌：每次重新安排或状态变化都 +1，旧回调据此作废
 @property (nonatomic, assign) NSUInteger lyricsTransitionToken;
 // 已调度的目标行与触发时刻：tick 时同一行、时间一致就不重复排队
@@ -2727,10 +2986,11 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 @property (nonatomic, assign) NSTimeInterval lyricsTransitionFireAt;
 @property (nonatomic, strong) NSTimer *lyricsTimer;
 @property (nonatomic, assign) NSTimeInterval lyricsTimerInterval;
-// 歌词偏移缓存：10 Hz 路径不再每次读 NSUserDefaults
+// 歌词偏移缓存：高频刷新路径不再每次读 NSUserDefaults
 @property (nonatomic, assign) double cachedGlobalOffset;
 @property (nonatomic, assign) double cachedSongOffset;
 @property (nonatomic, assign) BOOL lyricsOffsetDirty;
+@property (nonatomic, assign) NSUInteger lyricsDelayEditToken;
 @property (nonatomic, strong) LyricsLineView *popoverLyrics;
 @property (nonatomic, strong) LyricsLineView *lyricsBarView;
 @property (nonatomic, strong) ScrubSlider *lyricsBarSlider;
@@ -2779,7 +3039,8 @@ typedef NS_ENUM(NSInteger, PageControlProblem) {
 
 // 在系统 Now Playing 对应的标签页里执行封面跳转或页面动作（上一集/下一集）。
 // actionJS 为空时执行封面跳转；非空时在匹配到的标签页执行动作，匹配失败则回退当前标签页。
-static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, NSString *title, NSString *actionJS) {
+static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, NSString *title, NSString *actionJS,
+                                  BOOL allowFrontFallback) {
     NSString *target = title ?: @"";
     target = [target stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
     target = [target stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
@@ -2801,6 +3062,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             @"set targetTitle to \"%@\"\n"
              "set focusJS to \"%@\"\n"
              "set actionJS to \"%@\"\n"
+             "set allowFrontFallback to %@\n"
              "tell application \"%@\"\n"
              "  with timeout of 10 seconds\n"
              "    set bestScore to 0\n"
@@ -2824,7 +3086,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
              "            set score to 1000\n"
              "          else if tt contains targetTitle then\n"
              "            set score to 500 + (length of targetTitle)\n"
-             "          else if tt is not \"\" and targetTitle contains tt then\n"
+             "          else if tt is not \"\" and (length of tt) >= 4 and targetTitle contains tt then\n"
              "            set score to 100 + (length of tt)\n"
              "          end if\n"
              "        end if\n"
@@ -2905,7 +3167,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
              "            set actionResult to (do JavaScript actionJS in tab bestTabIndex of window id bestWindowID)\n"
              "          end timeout\n"
              "        on error errmsg number errnum\n"
-             "          set actionResult to \"error \" & errnum\n"
+             "          set actionResult to \"error \" & errnum & \": \" & errmsg\n"
              "        end try\n"
              "        return \"match by=\" & matchedBy & \" score=\" & bestScore & \" window=\" & bestWindowID & \" tab=\" & bestTabIndex & \" action=\" & actionResult\n"
              "      end if\n"
@@ -2923,27 +3185,28 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
              "      activate\n"
              "      return \"match by=\" & matchedBy & \" score=\" & bestScore & \" window=\" & bestWindowID & \" tab=\" & bestTabIndex & \" raised=\" & raised & \" selected=\" & selected & \" state=\" & bestState & \" media=\" & bestMedia & \" title=\" & bestTitle & \" tabs=\" & allTitles\n"
              "    end if\n"
-             "    if actionJS is not \"\" then\n"
+             "    if allowFrontFallback and actionJS is not \"\" then\n"
              "      set actionResult to \"\"\n"
              "      try\n"
              "        with timeout of 3 seconds\n"
              "          set actionResult to (do JavaScript actionJS in current tab of front window)\n"
              "        end timeout\n"
              "      on error errmsg number errnum\n"
-             "        set actionResult to \"error \" & errnum\n"
+             "        set actionResult to \"error \" & errnum & \": \" & errmsg\n"
              "      end try\n"
              "      return \"nomatch target=\" & targetTitle & \" action=\" & actionResult\n"
              "    end if\n"
              "    activate\n"
              "    return \"nomatch target=\" & targetTitle & \" tabs=\" & allTitles\n"
              "  end timeout\n"
-             "end tell", target, focusJS, action, appName];
+             "end tell", target, focusJS, action, allowFrontFallback ? @"true" : @"false", appName];
     }
 
     return [NSString stringWithFormat:
         @"set targetTitle to \"%@\"\n"
          "set focusJS to \"%@\"\n"
          "set actionJS to \"%@\"\n"
+         "set allowFrontFallback to %@\n"
          "tell application \"%@\"\n"
          "  with timeout of 10 seconds\n"
          "    set bestScore to 0\n"
@@ -2969,7 +3232,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
          "              set score to 1000\n"
          "            else if tt contains targetTitle then\n"
          "              set score to 500 + (length of targetTitle)\n"
-         "            else if tt is not \"\" and targetTitle contains tt then\n"
+         "            else if tt is not \"\" and (length of tt) >= 4 and targetTitle contains tt then\n"
          "              set score to 100 + (length of tt)\n"
          "            end if\n"
          "          end if\n"
@@ -3054,7 +3317,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
          "            set actionResult to (execute tab bestTabIndex of window id bestWindowID javascript actionJS)\n"
          "          end timeout\n"
          "        on error errmsg number errnum\n"
-         "          set actionResult to \"error \" & errnum\n"
+         "          set actionResult to \"error \" & errnum & \": \" & errmsg\n"
          "        end try\n"
          "        return \"match by=\" & matchedBy & \" score=\" & bestScore & \" window=\" & bestWindowID & \" tab=\" & bestTabIndex & \" action=\" & actionResult\n"
          "      end if\n"
@@ -3081,21 +3344,47 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
          "      activate\n"
          "      return \"match by=\" & matchedBy & \" score=\" & bestScore & \" window=\" & bestWindowID & \" tab=\" & bestTabIndex & \" raised=\" & raised & \" selected=\" & selected & \" state=\" & bestState & \" media=\" & bestMedia & \" title=\" & bestTitle & \" tabs=\" & allTitles\n"
          "    end if\n"
-         "    if actionJS is not \"\" then\n"
+         "    if allowFrontFallback and actionJS is not \"\" then\n"
          "      set actionResult to \"\"\n"
          "      try\n"
          "        with timeout of 3 seconds\n"
          "          set actionResult to (execute active tab of front window javascript actionJS)\n"
          "        end timeout\n"
          "      on error errmsg number errnum\n"
-         "        set actionResult to \"error \" & errnum\n"
+         "        set actionResult to \"error \" & errnum & \": \" & errmsg\n"
          "      end try\n"
          "      return \"nomatch target=\" & targetTitle & \" action=\" & actionResult\n"
          "    end if\n"
          "    activate\n"
          "    return \"nomatch target=\" & targetTitle & \" tabs=\" & allTitles\n"
          "  end timeout\n"
-         "end tell", target, focusJS, action, appName];
+         "end tell", target, focusJS, action, allowFrontFallback ? @"true" : @"false", appName];
+}
+
+static BOOL BridgeNumberValid(id value, BOOL required) {
+    if (!value) return !required;
+    if (![value isKindOfClass:[NSNumber class]]) return NO;
+    return isfinite([value doubleValue]);
+}
+
+// 桥接文件是外部输入：写入端可能把 NaN/Infinity 序列化成 null（NSNull），
+// 在入口统一校验字段类型，避免下游 doubleValue / length 触发未捕获异常
+static BOOL ProjectBridgeStateValid(NSDictionary *state) {
+    if (![state isKindOfClass:[NSDictionary class]]) return NO;
+    if (!BridgeNumberValid(state[@"updatedAt"], YES)) return NO;
+    if (!BridgeNumberValid(state[@"processId"], YES)) return NO;
+    if (!BridgeNumberValid(state[@"position"], NO)) return NO;
+    if (!BridgeNumberValid(state[@"duration"], NO)) return NO;
+    if (!BridgeNumberValid(state[@"playbackRate"], NO)) return NO;
+    id playing = state[@"playing"];
+    if (playing && ![playing isKindOfClass:[NSNumber class]]) return NO;
+    id title = state[@"title"];
+    if (title && ![title isKindOfClass:[NSString class]]) return NO;
+    id artist = state[@"artist"];
+    if (artist && ![artist isKindOfClass:[NSString class]]) return NO;
+    id action = state[@"action"];
+    if (action && ![action isKindOfClass:[NSString class]]) return NO;
+    return YES;
 }
 
 @implementation AppDelegate
@@ -3109,10 +3398,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     NSTimeInterval age = (NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
     if (!isfinite(age) || age < -0.5) return nil;
     pid_t processID = (pid_t)[state[@"processId"] intValue];
-    if (processID <= 0 ||
-        ![NSRunningApplication runningApplicationWithProcessIdentifier:processID]) {
-        return nil;
-    }
+    NSRunningApplication *projectApplication =
+        processID > 0 ? [NSRunningApplication runningApplicationWithProcessIdentifier:processID] : nil;
+    if (!projectApplication) return nil;
 
     // A confirmed project source uses the latest play/pause/seek anchor until
     // the next action. Before MediaRemote identifies that source, only accept
@@ -3128,12 +3416,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         }
         confirmedProjectSource = YES;
     } else if (sourceApp.length) {
-        return nil;
+        if (![sourceApp isEqualToString:projectApplication.bundleIdentifier]) return nil;
+        confirmedProjectSource = YES;
     }
     if (!confirmedProjectSource && age > 2.5) return nil;
 
-    NSString *bridgeTitle = state[@"title"];
-    NSString *bridgeArtist = state[@"artist"];
+    NSString *bridgeTitle = [state[@"title"] isKindOfClass:[NSString class]] ? state[@"title"] : nil;
+    NSString *bridgeArtist = [state[@"artist"] isKindOfClass:[NSString class]] ? state[@"artist"] : nil;
     if (title.length &&
         !LyricsStringsEqual(LyricsNormalized(bridgeTitle ?: @""), LyricsNormalized(title))) {
         return nil;
@@ -3150,12 +3439,18 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)applyProjectBridgeStateIfMatchingCurrentMedia {
+    [self applyProjectBridgeStateIfMatchingCurrentMediaForce:NO];
+}
+
+- (void)applyProjectBridgeStateIfMatchingCurrentMediaForce:(BOOL)force {
     NSDictionary *state = [self matchingProjectBridgeStateForTitle:self.titleText
                                                              artist:self.artistText
                                                            duration:self.duration];
     if (!state) return;
     double updatedAt = [state[@"updatedAt"] doubleValue];
-    if (updatedAt <= self.projectBridgeLastAppliedUpdate) return;
+    // 常规路径只在拿到新 updatedAt 时应用一次（避免每轮 poll 重放桥接覆盖 MR 状态与刷日志）；
+    // 仅来源身份变化等场景用 force 强制重放一次，以恢复被清掉的标题/歌词或填 FallbackIdentifier
+    if (!force && updatedAt <= self.projectBridgeLastAppliedUpdate) return;
     self.projectBridgeLastAppliedUpdate = updatedAt;
     NSTimeInterval age = MAX(0, NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
     double rate = [state[@"playbackRate"] doubleValue];
@@ -3163,9 +3458,21 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     double duration = [state[@"duration"] doubleValue];
     double position = [state[@"position"] doubleValue] + (playing ? age * MAX(rate, 0.0) : 0.0);
     if (duration > 0) position = MIN(position, duration);
+    NSString *action = [state[@"action"] isKindOfClass:[NSString class]]
+        ? state[@"action"] : @"state";
+    if ([action isEqualToString:@"restore"] && position < 0.001 && self.position > 0.05) {
+        position = self.position;
+        NSMutableDictionary *preservedState = [state mutableCopy];
+        preservedState[@"position"] = @(position);
+        // 位置已锚定到当前时刻，同步更新 updatedAt，否则下次会多算一次 age 外推
+        preservedState[@"updatedAt"] = @(NSDate.date.timeIntervalSince1970 * 1000.0);
+        self.projectBridgeState = preservedState;
+        Log(@"project bridge preserved restored position=%.3f", position);
+    }
     self.position = MAX(position, 0);
     self.positionAnchorAt = [NSDate timeIntervalSinceReferenceDate];
     self.lastNowPlayingTimestamp = NSDate.date;
+    self.duration = duration > 0 ? duration : self.duration;
     if (!self.titleText.length || !self.nowPlayingSourceAppBundleID.length) {
         self.titleText = [state[@"title"] isKindOfClass:[NSString class]]
             ? state[@"title"] : self.titleText;
@@ -3180,7 +3487,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.hasMedia = self.titleText.length > 0;
         [self lyricsTrackDidChangeIfNeeded];
     }
-    self.duration = duration > 0 ? duration : self.duration;
+    self.hasMedia = self.titleText.length > 0;
+    self.missCount = 0;
+    [self refreshControlAvailability];
     self.mediaPlaybackRate = playing ? (rate > 0 ? rate : 1.0) : 0;
     self.playing = playing;
     self.lastPlaying = playing;
@@ -3195,7 +3504,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)readProjectBridgeState {
-    if (!self.projectBridgeDirectoryPath.length) return;
+    if (self.terminating || !self.projectBridgeDirectoryPath.length) return;
     NSString *file = [self.projectBridgeDirectoryPath stringByAppendingPathComponent:@"project-playback.json"];
     NSData *data = [NSData dataWithContentsOfFile:file];
     if (!data.length || data.length > 8192) return;
@@ -3203,7 +3512,14 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
     if (error || ![json isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *state = json;
-    if ([state[@"updatedAt"] doubleValue] <= [self.projectBridgeState[@"updatedAt"] doubleValue]) return;
+    if (!ProjectBridgeStateValid(state)) return;
+    double updatedAt = [state[@"updatedAt"] doubleValue];
+    double nowMs = NSDate.date.timeIntervalSince1970 * 1000.0;
+    // 拒绝明显超前的未来时间戳（>60s）：不能让它进入内存去重水位，否则后续真实写入全部被 < 挡住
+    if (updatedAt > nowMs + 60000) return;
+    if (updatedAt <= self.projectBridgeMinUpdatedAt) return;
+    // Date.now() 只有毫秒精度：同毫秒内的后一次写入用 < 判断放行，避免丢掉新动作
+    if (updatedAt < [self.projectBridgeState[@"updatedAt"] doubleValue]) return;
     self.projectBridgeState = [state copy];
     [self applyProjectBridgeStateIfMatchingCurrentMedia];
 }
@@ -3263,9 +3579,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.jsUnsupportedBrowsers = [NSMutableSet set];
     self.warnedPermissionKeys = [NSMutableSet set];
     self.runningBundleIDs = [NSMutableSet set];
+    self.seenRunningSourceBundles = [NSMutableSet set];
+    self.touchBarItems = [NSMutableDictionary dictionary];
     self.musicClockUnavailableApps = [NSMutableSet set];
     self.lyricsCache = [[NSCache alloc] init];
     self.lyricsCache.countLimit = 8;
+    self.lyricsCache.totalCostLimit = 16 * 1024 * 1024;
     self.lyricsFailures = [NSMutableDictionary dictionary];
     self.manualLyricsQueries = [NSMutableDictionary dictionary];
     NSDictionary *storedQueries = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"LyricsManualQueries"];
@@ -3611,6 +3930,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     self.popoverPlayButton = play;
     self.popoverPrevButton = prev;
     self.popoverNextButton = next;
+    self.popoverBackButton = back;
+    self.popoverForwardButton = forward;
     prev.enabled = self.episodeControlsEnabled;
     next.enabled = self.episodeControlsEnabled;
     back.enabled = self.seekControlsEnabled;
@@ -3696,6 +4017,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.popoverSpeedButton = nil;
         self.popoverPrevButton = nil;
         self.popoverNextButton = nil;
+        self.popoverBackButton = nil;
+        self.popoverForwardButton = nil;
         self.popoverLyrics = nil;
     });
 }
@@ -3772,7 +4095,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
     NSString *appName = BrowserInfo(browser)[@"name"];
     NSString *targetTitle = self.titleText ?: @"";
-    NSString *source = BrowserTabScript(appName, dialect, targetTitle, @"");
+    NSString *source = BrowserTabScript(appName, dialect, targetTitle, @"", YES);
     // 连点封面只保留最后一次请求；已经开始的脚本无法取消，但排队中的旧请求直接丢弃
     self.focusRequestGeneration += 1;
     NSUInteger generation = self.focusRequestGeneration;
@@ -3869,7 +4192,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 - (void)updatePopover {
     if (!self.popoverTitle) return;
-    NSString *title = self.titleText.length ? self.titleText : @"No media playing";
+    // hasMedia 为 YES 时绝不显示 No media playing（页面兜底标题到达前只短暂显示 Media playing）
+    NSString *title = self.titleText.length ? self.titleText
+        : (self.hasMedia ? @"Media playing" : @"No media playing");
     if (![self.popoverTitle.stringValue isEqualToString:title]) {
         self.popoverTitle.stringValue = title;
         self.popoverTitle.toolTip = self.titleText.length ? self.titleText : nil;
@@ -3932,11 +4257,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 点 Control Strip 图标说明显示器已经点亮
     [self resumeAfterDisplayWake];
     // 点 Control Strip 图标 = 从最小化恢复；没有媒体时也展开空闲控制条。
-    // 已经展开时只刷新数据，避免闪一下
+    // 已经展开时只刷新数据，避免闪一下；恢复时直接 present，不背靠背 dismiss+present
     self.userCollapsed = NO;
     BOOL visible = [[self.bar valueForKey:@"visible"] boolValue];
     if (!self.presented || !visible) {
-        [self dismissBar];
         [self presentBar];
     }
     [self poll];
@@ -3945,7 +4269,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)quit {
-    [self dismissBar];
+    // 清理统一交给 applicationWillTerminate，避免重复 dismiss
     [NSApp terminate:nil];
 }
 
@@ -3973,6 +4297,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 #pragma mark - Touch Bar
 
 - (NSTouchBarItem *)touchBar:(NSTouchBar *)touchBar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier {
+    // 按 identifier 缓存并复用 item，保证 self.playButton 等引用永远指向屏幕上的实例
+    NSCustomTouchBarItem *cached = self.touchBarItems[identifier];
+    if (cached) return cached;
     if ([identifier isEqualToString:kPlayItem]) {
         NSButton *button = [NSButton buttonWithImage:Symbol(@"play.fill") target:self action:@selector(togglePlayPause:)];
         button.bordered = NO;
@@ -3983,6 +4310,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         item.view = button;
         item.customizationLabel = @"Play/Pause";
         self.playButton = button;
+        self.touchBarItems[identifier] = item;
         return item;
     }
 
@@ -4000,6 +4328,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         item.view = button;
         item.customizationLabel = forward ? @"Next Episode" : @"Previous Episode";
         if (forward) self.nextButton = button; else self.prevButton = button;
+        self.touchBarItems[identifier] = item;
         return item;
     }
 
@@ -4017,6 +4346,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         item.view = button;
         item.customizationLabel = forward ? @"Forward 10 Seconds" : @"Back 10 Seconds";
         if (forward) self.forwardButton = button; else self.backButton = button;
+        self.touchBarItems[identifier] = item;
         return item;
     }
 
@@ -4033,6 +4363,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         item.view = button;
         item.customizationLabel = @"Speed";
         self.speedButton = button;
+        self.touchBarItems[identifier] = item;
         return item;
     }
 
@@ -4088,7 +4419,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         item.customizationLabel = @"Lyrics";
         self.lyricsBarView = view;
         self.lyricsBarSlider = slider;
-        [self updateLyricsDisplay];
+        self.touchBarItems[identifier] = item;
         return item;
     }
 
@@ -4101,10 +4432,14 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)presentBar {
+    if (self.terminating) return;
     SEL selector = NSSelectorFromString(@"presentSystemModalTouchBar:placement:systemTrayItemIdentifier:");
     if (![NSTouchBar respondsToSelector:selector]) return;
-    // 歌词栏是否参与在这期间可能已经变化，挂载前先同步一次
-    self.bar.defaultItemIdentifiers = [self barIdentifiers];
+    // 歌词栏是否参与在这期间可能已经变化，只在变化时重设 identifiers，避免重建视图树
+    NSArray<NSTouchBarItemIdentifier> *identifiers = [self barIdentifiers];
+    if (![self.bar.defaultItemIdentifiers isEqualToArray:identifiers]) {
+        self.bar.defaultItemIdentifiers = identifiers;
+    }
     // 托盘标识和 Control Strip 图标对应
     ((void (*)(id, SEL, NSTouchBar *, NSInteger, NSTouchBarItemIdentifier))objc_msgSend)([NSTouchBar class], selector, self.bar, 0, kControlStripItem);
     self.presented = YES;
@@ -4138,8 +4473,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (self.presented) Log(@"bar dismissed by app");
     self.presented = NO;
     self.dismissingBarInternally = NO;
-    // 系统收起模态条时可能顺带移除图标，重新声明一次保证最小化入口还在
-    [self syncControlStripPresence];
+    // 系统收起模态条时可能顺带移除图标，重新声明一次保证最小化入口还在；退出时不再声明
+    if (!self.terminating) [self syncControlStripPresence];
     [self refreshFastTimer];
 }
 
@@ -4150,6 +4485,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
         Log(@"bar visible=%d (presented=%d)", visible, self.presented);
         if (visible) {
+            // 屏幕上有这条 bar：presented/barVisible 必须同步为真，避免状态失同步导致后续不再刷新
+            self.presented = YES;
+            self.userCollapsed = NO;
             // 触控栏能显示说明显示器已经点亮：作为唤醒通知的兜底
             [self resumeAfterDisplayWake];
         }
@@ -4163,15 +4501,15 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             if (visible && self.presented) {
                 // 重新出现时先把歌词/进度画对，再补一次数据
                 [self updateLyricsDisplay];
-                [self poll];
+                if (!self.terminating) [self poll];
+            }
+            if (visible) {
+                // 系统重新显示控制条时顺手恢复关闭箱（只在可见性变化时调用，减少 DFR IPC）
+                ShowSystemModalCloseBox(YES);
             }
         }
-        if (visible) {
-            // 系统重新显示控制条时顺手恢复关闭箱，不额外轮询
-            ShowSystemModalCloseBox(YES);
-        }
         if (!visible && self.presented && !self.dismissingBarInternally &&
-            [NSApp isActive] && now - self.lastPresentAt > 1.0) {
+            !self.terminating && [NSApp isActive] && now - self.lastPresentAt > 1.0) {
             // 只有本应用在前台时才可能是用户点了关闭箱；
             // 切到别的应用、按 Fn、锁屏等导致的隐藏不算
             self.presented = NO;
@@ -4218,6 +4556,15 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     NSString *bundleID = app.bundleIdentifier;
     // 刚激活的应用肯定在运行：补进缓存，下一次判断不必全量扫描
     if (bundleID.length) [self.runningBundleIDs addObject:bundleID];
+    // 音乐 App 重新激活时也恢复歌词位置校准（用户可能刚补了 Automation 权限）
+    if ([self.musicClockUnavailableApps containsObject:bundleID]) {
+        [self.musicClockUnavailableApps removeObject:bundleID];
+    }
+    // 浏览器重新激活时给它一次自愈机会（用户刚打开 JS 权限或上次只是瞬态报错），不必重启 TouchBarPlayer
+    if ([self.jsUnsupportedBrowsers containsObject:bundleID]) {
+        [self.jsUnsupportedBrowsers removeObject:bundleID];
+        Log(@"cleared transient jsUnsupported flag for %@", bundleID);
+    }
     if (!BrowserInfo(bundleID)) return;
     // browserOnly 模式下控制条会随浏览器失焦收起，回到浏览器时尽快重新挂上
     if ([self browserOnly]) [self poll];
@@ -4239,11 +4586,56 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)workspaceApplicationTerminated:(NSNotification *)notification {
-    NSString *bundleID = [notification.userInfo[NSWorkspaceApplicationKey] bundleIdentifier];
-    if (!bundleID.length) return;
-    // 让下一次判断重新拉取运行列表；同时在当前缓存里立刻移除
-    [self.runningBundleIDs removeObject:bundleID];
-    self.runningAppsCacheAt = 0;
+    NSRunningApplication *terminatedApp = notification.userInfo[NSWorkspaceApplicationKey];
+    NSString *bundleID = terminatedApp.bundleIdentifier;
+    if (bundleID.length) {
+        // 让下一次判断重新拉取运行列表；同时在当前缓存里立刻移除
+        [self.runningBundleIDs removeObject:bundleID];
+        self.runningAppsCacheAt = 0;
+    }
+    if (self.screenAsleep) return;
+    // 当前媒体来源或桥接播放器进程退出：立刻重查来源与播放状态，不等下一轮慢轮询
+    pid_t terminatedPID = terminatedApp.processIdentifier;
+    BOOL bridgeSourceExited = NO;
+    if (terminatedPID > 0 && self.projectBridgeState) {
+        pid_t bridgePID = (pid_t)[self.projectBridgeState[@"processId"] intValue];
+        bridgeSourceExited = bridgePID > 0 && bridgePID == terminatedPID;
+    }
+    BOOL sourceExited =
+        (bundleID.length && ([bundleID isEqualToString:self.nowPlayingSourceAppBundleID ?: @""] ||
+                             [bundleID isEqualToString:self.nowPlayingSourceBrowserBundleID ?: @""])) ||
+        bridgeSourceExited;
+    if (!sourceExited) return;
+    Log(@"now playing source app terminated: %@", bundleID ?: @"unknown");
+    self.sourceQueryRequested = YES;
+    self.lastSourceQueryAt = 0;
+    self.sourceQueryInFlight = NO;
+    self.sourceQueryGeneration += 1;
+    [self poll];
+    // MediaRemote 清理退出进程会话可能稍慢，补一次延迟确认避免残留
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!self.screenAsleep) [self poll];
+    });
+}
+
+- (BOOL)currentMediaSourceIsRunning {
+    NSString *sourceApp = self.nowPlayingSourceAppBundleID;
+    if (!sourceApp.length) return YES;
+    long long fallbackPID = [self fallbackProcessIDFromIdentifier:sourceApp];
+    if (fallbackPID > 0) {
+        // NSRunningApplication 只覆盖 GUI App，对 helper/渲染进程会返回 nil；kill(pid,0) 覆盖所有进程
+        return kill((pid_t)fallbackPID, 0) == 0 || errno == EPERM;
+    }
+    // 对从未在 GUI 运行列表出现过的 bundle（如后台 helper）不按退出处理，避免误判活着的媒体
+    if (![self.seenRunningSourceBundles containsObject:sourceApp]) {
+        if ([self appIsRunningWithBundleID:sourceApp]) {
+            [self.seenRunningSourceBundles addObject:sourceApp];
+            return YES;
+        }
+        return YES;
+    }
+    return [self appIsRunningWithBundleID:sourceApp];
 }
 
 // 显示器休眠时触控栏、状态栏都不可见：直接停表，熄屏期间一次轮询都不做。
@@ -4252,6 +4644,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)screensDidSleep:(NSNotification *)notification {
     if (self.screenAsleep) return;
     self.screenAsleep = YES;
+    // 休眠期间音频不推进但墙钟会走：作废旧桥接锚点，唤醒后等播放器下一次真实写入再采用
+    self.projectBridgeMinUpdatedAt = NSDate.date.timeIntervalSince1970 * 1000.0;
+    self.projectBridgeState = nil;
+    self.projectBridgeLastAppliedUpdate = 0;
     [self.timer invalidate];
     self.timer = nil;
     self.scheduledPollInterval = 0;
@@ -4285,6 +4681,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         (MRGetNowPlayingClientFn)MediaRemoteSymbol("MRMediaRemoteGetNowPlayingClient");
     if (!getClient) return; // 接口不可用：继续沿用旧的“前台浏览器”逻辑
 
+    // 只有在真正发起查询时才消费 sourceQueryRequested / 更新时间，避免 2s 在飞早退吞掉变更请求
+    self.sourceQueryRequested = NO;
+    self.lastSourceQueryAt = now;
     self.sourceQueryInFlight = YES;
     self.sourceQueryStartedAt = now;
     self.sourceQueryGeneration += 1;
@@ -4306,24 +4705,41 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         NSString *browser = [self browserBundleIDForSourceBundle:bundle parent:parent];
         // 点击封面时用这个 bundle 激活应用；Safari 等来源是子系统，需要回到宿主应用
         NSString *appBundle = browser.length ? browser : (parent.length ? parent : bundle);
-        BOOL appChanged = self.nowPlayingSourceKnown &&
-                          self.nowPlayingSourceAppBundleID.length > 0 &&
-                          ![self.nowPlayingSourceAppBundleID isEqualToString:appBundle];
+        BOOL rawAppChanged = self.nowPlayingSourceKnown &&
+                             self.nowPlayingSourceAppBundleID.length > 0 &&
+                             ![self.nowPlayingSourceAppBundleID isEqualToString:appBundle];
+        // FallbackIdentifier-<pid> 与真实 bundleIdentifier 指向同一进程时不算换应用，避免清标题/歌词抖动
+        BOOL sameProcess = NO;
+        long long oldPid = [self fallbackProcessIDFromIdentifier:self.nowPlayingSourceAppBundleID];
+        long long newPid = [self fallbackProcessIDFromIdentifier:appBundle];
+        if (oldPid > 0 && newPid == 0) {
+            NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)oldPid];
+            sameProcess = ra.bundleIdentifier.length && [ra.bundleIdentifier isEqualToString:appBundle];
+        } else if (newPid > 0 && oldPid == 0) {
+            NSRunningApplication *ra = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)newPid];
+            sameProcess = ra.bundleIdentifier.length && [ra.bundleIdentifier isEqualToString:self.nowPlayingSourceAppBundleID];
+        }
+        BOOL appChanged = rawAppChanged && !sameProcess;
         if (appChanged) {
             // 系统「正在播放」换到了另一个应用：旧应用的标题、歌手和歌词不再有效。
             // 新会话（常见于网页视频）可能暂时不上报标题，不能把上一首歌的信息留在界面上。
             Log(@"now playing app changed: %@ -> %@ (clearing stale metadata)",
                 self.nowPlayingSourceAppBundleID, appBundle);
             self.titleText = nil;
+            self.titleIsPageFallback = NO;
             self.artistText = nil;
+            self.rate = 0;
+            self.pageGeneration += 1;
             self.externalClockOffset = 0;
             self.lastExternalClockCalibrationAt = 0;
+            if (self.speedButton && !self.barScrubbing) self.speedButton.title = @"1x";
             [self clearLyricsStateRePresenting:YES];
             [self updateStatusItemAppearance];
             if (self.popover.isShown) {
                 [self updatePopover];
             }
         }
+        NSString *previousSourceApp = self.nowPlayingSourceAppBundleID;
         BOOL changed = !self.nowPlayingSourceKnown ||
                        !LyricsStringsEqual(self.nowPlayingSourceBrowserBundleID, browser);
         self.nowPlayingSourceMissCount = 0;
@@ -4334,8 +4750,16 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             Log(@"now playing source: %@ (bundle=%@ parent=%@ app=%@)",
                 browser ?: @"non-browser", bundle ?: @"-", parent ?: @"-", appBundle ?: @"-");
         }
-        [self applyProjectBridgeStateIfMatchingCurrentMedia];
+        // 仅在来源 bundle 变化时强制重放一次桥接，避免 Fallback -> 真实 bundle 切换时身份/歌词卡住
+        BOOL sourceBundleChanged = ![previousSourceApp isEqualToString:appBundle];
+        [self applyProjectBridgeStateIfMatchingCurrentMediaForce:sourceBundleChanged];
         [self refreshControlAvailability];
+        // 切到浏览器新媒体后立刻读一次页面标题/状态（含 Safari 不上报 title 的情况），不用等页面轮询退避
+        if (sourceBundleChanged && browser.length && self.hasMedia &&
+            [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
+            self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
+            [self syncPageStateFromCurrentTab:NO];
+        }
         return;
     }
 
@@ -4348,6 +4772,15 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         Log(@"now playing source unknown");
         [self refreshControlAvailability];
     }
+}
+
+- (long long)fallbackProcessIDFromIdentifier:(NSString *)identifier {
+    NSString *prefix = @"FallbackIdentifier-";
+    if (![identifier hasPrefix:prefix]) return 0;
+    NSScanner *scanner = [NSScanner scannerWithString:[identifier substringFromIndex:prefix.length]];
+    long long pid = 0;
+    if ([scanner scanLongLong:&pid] && scanner.isAtEnd && pid > 0) return pid;
+    return 0;
 }
 
 - (BOOL)browserMediaSource {
@@ -4377,6 +4810,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.popoverPrevButton.enabled = episode;
         self.popoverNextButton.enabled = episode;
         self.popoverSpeedButton.enabled = browser;
+        self.popoverBackButton.enabled = seek;
+        self.popoverForwardButton.enabled = seek;
         Log(@"controls: browser=%d episode=%d seek=%d", browser, episode, seek);
     }
     // 播放按钮只跟随有无媒体，每次调用都更新，避免直播等 browser/seek 状态不变时漏掉
@@ -4434,11 +4869,11 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self readProjectBridgeState];
     [self requestNowPlayingInfo];
 
-    // 来源变化很少：有通知时应用变更会立刻触发查询，这里只做很慢的兜底
-    NSTimeInterval sourceInterval = self.notificationsActive ? 300.0 : (self.hasMedia ? 5.0 : 10.0);
-    if (self.sourceQueryRequested || now - self.lastSourceQueryAt >= sourceInterval) {
-        self.sourceQueryRequested = NO;
-        self.lastSourceQueryAt = now;
+    // 来源变化很少：有通知时应用变更会立刻触发查询，这里只做很慢的兜底；
+    // 有查询挂起超过 2s 时也进 refreshNowPlayingSource 走超时重试，不让 sourceQueryInFlight 卡 300 秒
+    NSTimeInterval sourceInterval = self.notificationsActive ? 60.0 : (self.hasMedia ? 5.0 : 10.0);
+    if (self.sourceQueryRequested || now - self.lastSourceQueryAt >= sourceInterval ||
+        (self.sourceQueryInFlight && now - self.sourceQueryStartedAt >= 2.0)) {
         [self refreshNowPlayingSource];
     }
 
@@ -4503,10 +4938,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                      revision:(NSUInteger)revision {
     if (generation != self.infoQueryGeneration) return;
     self.infoQueryInFlight = NO;
-    // A Now Playing notification invalidates a snapshot already being paired
-    // with the async playing-state query. The notification path schedules a
-    // fresh poll, so never apply the older half-pair here.
-    if (revision != self.nowPlayingRevision) return;
+    // 配对期间收到新通知：这份半旧快照不用，但立即补一次新查询（并发查询仍只有 1 个），
+    // 防止旧代码既作废 generation 又置 infoQueryInFlight=NO 造成高频通知下持续饥饿
+    if (revision != self.nowPlayingRevision) {
+        if (!self.screenAsleep && !self.terminating) [self requestNowPlayingInfo];
+        return;
+    }
     [self applyNowPlaying:dict systemPlaying:systemPlaying];
 }
 
@@ -4538,10 +4975,17 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     BOOL sourceMayHaveChanged =
         [notification.name isEqualToString:self.nowPlayingAppChangedNotificationName];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.terminating) return;
         self.nowPlayingRevision += 1;
-        self.infoQueryGeneration += 1;
-        self.infoQueryInFlight = NO;
-        if (sourceMayHaveChanged) self.sourceQueryRequested = YES;
+        // 只递增 revision 让在途结果作废后自动补查，不在这里强行重置 infoQueryInFlight 导致并发堆积
+        if (sourceMayHaveChanged) {
+            self.sourceQueryRequested = YES;
+        } else if (self.hasMedia || self.lastSourceQueryAt > 0) {
+            // 系统有时不换 appName 通知只换 infoName（例如从旧会话切到标题为空的网页媒体）：
+            // 媒体信息/播放状态变化也请求重查来源，节流为最多 1 秒一次（GetNowPlayingClient 很轻量）
+            NSTimeInterval nowMono = [NSDate timeIntervalSinceReferenceDate];
+            if (nowMono - self.lastSourceQueryAt >= 1.0) self.sourceQueryRequested = YES;
+        }
         // 熄屏期间不做任何查询；若唤醒通知漏送而显示器其实已经点亮，这里顺手纠正
         if (self.screenAsleep) {
             if (DisplayIsAsleep()) return;
@@ -4557,6 +5001,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             self.notificationPollPending = NO;
+            if (self.screenAsleep || self.terminating) return;
             [self poll];
         });
     });
@@ -4565,10 +5010,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (NSTimeInterval)desiredPollInterval {
     // 面板打开时盯得更紧：外部 seek（例如在播放器里点歌词行）能更快反映到歌词；
     // 暂停时进度和歌词都不动，没必要继续 2 Hz 轮询
+    // 空快照待确认期间 hasMedia 仍为 YES，必须放在 hasMedia 判断之前，避免退化到 4s/10s 慢轮询
+    if (self.missCount > 0 && self.missCount < 3) return 0.8;
     if (self.popover.isShown) return self.playing ? 0.5 : 1.5;
     if (!self.hasMedia) {
-        // 媒体刚消失：快速确认几次，尽快把控制条切换成空闲外观
-        if (self.missCount > 0 && self.missCount < 3) return 2.0;
         // 真正空闲：新媒体出现时有系统通知负责唤醒，兜底轮询放宽到 30 秒
         return self.notificationsActive ? 30.0 : 5.0;
     }
@@ -4580,8 +5025,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 // 一次性定时器：按"距离下次该轮询还有多久"重排，空闲时不再固定 2 Hz 唤醒
 - (void)scheduleMainTimerWithInterval:(NSTimeInterval)interval {
-    // 熄屏期间不排任何轮询：恢复由 resumeAfterDisplayWake 负责
-    if (self.screenAsleep) {
+    // 熄屏或退出期间不排任何轮询：恢复由 resumeAfterDisplayWake 负责
+    if (self.screenAsleep || self.terminating) {
         [self.timer invalidate];
         self.timer = nil;
         self.scheduledPollInterval = 0;
@@ -4604,6 +5049,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 }
 
 - (void)timerTick {
+    // 一次性定时器回调返回后就会失效（回调期间 valid 仍为 YES）：
+    // 先清掉引用，避免重排时被“间隔未变”判断跳过，导致轮询链彻底中断
+    self.timer = nil;
+    self.scheduledPollInterval = 0;
     NSTimeInterval since = [NSDate timeIntervalSinceReferenceDate] - self.lastPollAt;
     NSTimeInterval desired = [self desiredPollInterval];
     if (since + 0.02 >= desired) {
@@ -4615,8 +5064,8 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 
 // 快速定时器按需存在：面板或控制条歌词位可见且播放中才运行。
 // 面板刷新频率按“每个 tick 进度条最多移动约一个像素”反推：
-// 长视频 2 Hz 就足够（10 Hz 只是在浪费主线程），只有短视频才需要回到 10 Hz。
-// 暂停、无歌词、界面不可见时直接销毁，空闲时不再有 10 Hz 唤醒。
+// 长视频 2 Hz 就足够，短视频最快 4 Hz（0.25s）更新细进度线即可。
+// 暂停、无歌词、界面不可见时直接销毁，空闲时不留高频定时器唤醒。
 - (void)refreshFastTimer {
     BOOL popoverVisible = self.popover.isShown;
     // 控制条歌词位现在自带进度线，所以即使还没找到歌词也要按 2 Hz 更新；
@@ -4658,16 +5107,27 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     if (!isfinite(duration) || duration < 0) duration = 0;
     if (!isfinite(elapsed) || elapsed < 0) elapsed = 0;
     if (!isfinite(rate)) rate = 0;
+    double mrElapsed = elapsed;
+    double mrRate = rate;
+    NSDate *mrTimestamp = timestamp;
     NSDictionary *projectBridge = [self matchingProjectBridgeStateForTitle:title
                                                                      artist:artist
                                                                    duration:duration];
     BOOL projectBridgeActive = projectBridge != nil;
     BOOL projectBridgePlaying = [projectBridge[@"playing"] boolValue];
     if (projectBridgeActive) {
+        if (!title.length && [projectBridge[@"title"] isKindOfClass:[NSString class]]) {
+            title = projectBridge[@"title"];
+        }
+        if (!artist.length && [projectBridge[@"artist"] isKindOfClass:[NSString class]]) {
+            artist = projectBridge[@"artist"];
+        }
+        if (duration <= 0) duration = [projectBridge[@"duration"] doubleValue];
         double updatedAt = [projectBridge[@"updatedAt"] doubleValue];
         NSTimeInterval age = MAX(0, NSDate.date.timeIntervalSince1970 * 1000.0 - updatedAt) / 1000.0;
         rate = projectBridgePlaying ? MAX([projectBridge[@"playbackRate"] doubleValue], 0.0) : 0;
         elapsed = [projectBridge[@"position"] doubleValue] + (projectBridgePlaying ? age * rate : 0.0);
+        if (duration > 0 && elapsed > duration) elapsed = duration;
         timestamp = NSDate.date;
         self.projectBridgeLastAppliedUpdate = updatedAt;
     }
@@ -4675,6 +5135,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.lastNowPlayingTimestamp = nil;
         self.hasLastReportedElapsed = NO;
         self.hasPendingBackwardPosition = NO;
+        // 换曲立即清掉上一首的页面倍速，避免后台播放按旧倍速外推（必须在 clockRate 计算之前）
+        self.rate = 0;
+        if (self.speedButton && !self.barScrubbing) self.speedButton.title = @"1x";
     }
     // 系统层维护的播放/暂停状态才权威：百度网盘等播放器暂停后不刷新快照，
     // 快照里的倍速会一直停留在暂停前的值
@@ -4704,11 +5167,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     NSString *sessionKey = NowPlayingSessionKey(dict);
     BOOL staleSession = sessionKey.length > 0 && [sessionKey isEqualToString:self.staleSessionKey];
     BOOL overrun = NO;
-    if (!staleSession && !systemPaused && duration > 0 && rate > 0.001 && timestamp) {
+    // 越界判定只用 MediaRemote 原始快照时钟（mrElapsed/mrTimestamp/mrRate），不用桥接外推值，
+    // 避免桥接时钟误差把 MR 的 sessionKey 误标成 staleSessionKey 清掉真会话
+    if (!staleSession && !systemPaused && duration > 0 && mrRate > 0.001 && mrTimestamp) {
         // 推算位置早已越过片尾：真实播放不可能停在片尾之外，连续两次确认就认定会话已结束。
         // 刚 seek 过的结果不可信，跳过这一轮判断；暂停时快照时间戳本来就不动，不能按越界处理
         BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
-        double rawPosition = elapsed + -[timestamp timeIntervalSinceNow] * rate;
+        double rawPosition = mrElapsed + -[mrTimestamp timeIntervalSinceNow] * mrRate;
         overrun = !justSought && rawPosition > duration + 2.0;
     }
     self.clockOverrunCount = overrun ? self.clockOverrunCount + 1 : 0;
@@ -4729,35 +5194,70 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // paused state with the previous positive rate; treating that first
     // snapshot as stale would replace a real mid-track elapsed value with 0.
     BOOL hadEstablishedPlaybackClock = self.hasMedia && self.playing && self.positionAnchorAt > 0;
-    if (!staleClock && hadEstablishedPlaybackClock && systemPaused &&
+    BOOL seekTransitionNow = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.5;
+    if (!staleClock && hadEstablishedPlaybackClock && systemPaused && !seekTransitionNow &&
         rate > 0.001 && sessionKey.length > 0) {
         staleClock = YES;
         self.staleClockSessionKey = sessionKey;
         Log(@"system paused while snapshot rate=%.2f; keeping local clock (\"%@\")", rate, title ?: @"");
-    } else if (staleClock && !systemPaused && rate <= 0.001) {
-        // A new, explicit stopped snapshot invalidates the old frozen-clock
-        // decision. A later playback session can then anchor from MediaRemote.
-        self.staleClockSessionKey = nil;
-        staleClock = NO;
+    } else if (self.staleClockSessionKey.length) {
+        // 清除条件不能要求 sessionKey 仍等于 staleClockSessionKey（键内含 rate>0，原条件互斥不可达）
+        if ((!systemPaused && rate <= 0.001) || (sessionKey.length && !staleClock)) {
+            self.staleClockSessionKey = nil;
+        }
     }
 
-    // 直播和部分站点不给时长：只要有标题就保留控制条，避免把正在播放的会话当成已结束
-    BOOL hasMedia = (duration > 0 || title.length > 0) && !staleSession;
+    // 直播和部分站点不给时长：只要有标题就保留控制条，避免把正在播放的会话当成已结束。
+    // 但来源进程已退出（有效桥接除外）时不可能是活跃媒体，立即按无媒体清理。
+    // 不用 || 短路跳过 currentMediaSourceIsRunning：让它每轮都跑，及时把运行中的来源 bundle 记入
+    // seenRunningSourceBundles，进程退出那一轮才能立即识别为已退出（不用多等 3 次 miss）
+    BOOL mediaSourceProcessRunning = [self currentMediaSourceIsRunning];
+    BOOL sourceRunning = projectBridgeActive || mediaSourceProcessRunning;
+    BOOL hasMedia = (duration > 0 || title.length > 0) && !staleSession && sourceRunning;
     BOOL wasHasMedia = self.hasMedia;
-    self.hasMedia = hasMedia;
     BOOL browserAllows = ![self browserOnly] || [self browserIsFrontmost];
 
     if (!hasMedia) {
         self.missCount += 1;
-        // 只在媒体真正消失的那一次清状态；空闲时 10 秒一轮的确认轮询
-        // 不再重复清空、重设按钮和重排（每轮都做纯属白烧 CPU）
-        if (wasHasMedia || self.missCount == 1) {
-            // 播放结束或浏览器已退出：立即清掉缓存，避免面板继续显示上一个视频
+        // miss 1/2 宽限内只计数和快速确认，不改 playing/不碰 pageSyncInterval：
+        // 避免瞬态空快照造成播放图标闪跳、歌词动画停走和页面退避被重置
+        if (!sourceRunning) {
+            Log(@"now playing source app is no longer running; clearing media");
+            if (sessionKey.length) self.staleSessionKey = sessionKey;
+            self.nowPlayingSourceKnown = NO;
+            self.nowPlayingSourceAppBundleID = nil;
+            self.nowPlayingSourceBrowserBundleID = nil;
+            self.nowPlayingSourceMissCount = 0;
+            self.sourceQueryRequested = YES;
+            self.lastSourceQueryAt = 0;
+            self.sourceQueryInFlight = NO;
+            self.sourceQueryGeneration += 1;
+            [self refreshNowPlayingSource];
+        }
+        if (self.missCount < 3 && !staleSession && sourceRunning) {
+            Log(@"Now Playing miss %ld; preserving current media", (long)self.missCount);
+            [self refreshFastTimer];
+            [self scheduleMainTimerWithInterval:0.8];
+            return;
+        }
+
+        self.hasMedia = NO;
+        // 已进入空闲态：归位 missCount，让 desiredPollInterval 直接回到空闲慢轮询
+        self.missCount = 3;
+        self.pageSyncInterval = 2.0;
+        self.pageGeneration += 1;
+        // 来源进程仍在时连续三次确认才清空；僵尸会话或来源已退出立即清理。
+        if (wasHasMedia || self.titleText.length || self.playing) {
+            self.rate = 0;
+            if (self.speedButton) self.speedButton.title = @"1x";
             self.titleText = nil;
             self.artistText = nil;
             self.artworkImage = nil;
             self.artworkFingerprint = 0;
             self.artworkIdentifier = nil;
+            self.lastContentItemIdentifier = nil;
+            self.lastUniqueIdentifier = nil;
+            self.titleIsPageFallback = NO;
             self.fetchedArtworkTitle = nil;
             self.lastArtworkAttemptAt = 0;
             self.artworkGeneration += 1;
@@ -4768,7 +5268,6 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             self.externalClockOffset = 0;
             self.lastExternalClockCalibrationAt = 0;
             [self clearLyricsStateRePresenting:NO];
-            // 没有媒体时播放按钮应回到 play 图标，避免保留上一个视频的暂停状态
             self.playing = NO;
             self.lastPlaying = NO;
             [self updatePlayButtonState];
@@ -4777,10 +5276,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 [self updatePopover];
             }
         }
-        // 偶发一次拿不到媒体信息不切换，连续 3 次才认为播放结束；
         // 控制条不撤下，改为空闲外观（按钮置灰、歌词位提示 No media playing），
         // 用户用关闭箱最小化过则只保留右侧图标
-        if (self.missCount >= 3) {
+        if (self.missCount >= 3 || !sourceRunning) {
             if (!browserAllows || self.userCollapsed) {
                 [self dismissBar];
             } else if (!self.presented) {
@@ -4788,19 +5286,19 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
                 Log(@"idle bar presented");
             }
         }
-        self.pageSyncInterval = 2.0;
         [self refreshFastTimer];
         return;
     }
 
-    if (!browserAllows) {
-        [self dismissBar];
-        return;
-    }
+    self.hasMedia = YES;
     self.missCount = 0;
+    if (!browserAllows) {
+        // browserOnly 隐藏期间只收控制条，不跳过位置/播放状态同步（否则 missCount 卡 1/2 永久 0.8s 轮询）
+        if (self.presented || [[self.bar valueForKey:@"visible"] boolValue]) [self dismissBar];
+    }
 
     // 新视频开始：重置最小化状态，控制条自动展开（关闭箱只影响当前视频）
-    if (!wasHasMedia) {
+    if (browserAllows && !wasHasMedia) {
         if (self.userCollapsed) Log(@"minimized state reset (media started)");
         self.userCollapsed = NO;
         // 控制条可能在应用失焦时被关闭箱收起（当时 KVO 没记成最小化）：
@@ -4809,7 +5307,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             [self dismissBar];
         }
     }
-    if (!self.presented && !self.userCollapsed) {
+    if (browserAllows && !self.presented && !self.userCollapsed) {
         [self presentBar];
         Log(@"bar presented");
     }
@@ -4843,12 +5341,13 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         position = self.seekTarget + (clockRate > 0 ? (now - self.lastSeekAt) * clockRate : 0);
     } else if (staleClock) {
         // 快照时间戳停在旧位置：暂停时冻结在暂停那一刻，恢复播放后从当前位置继续推进，
-        // 否则暂停期间会被旧倍速继续外推，恢复播放又会把暂停时长一次性算进进度
+        // 否则暂停期间会被旧倍速继续外推，恢复播放又会把暂停时长一次性算进进度。
+        // 刚暂停那一轮 self.playing 仍为 YES，用插值后的当前位置而非上一轮旧 self.position，避免进度回跳。
         double advance = 0;
         if (!systemPaused && clockRate > 0 && self.positionAnchorAt > 0) {
             advance = (now - self.positionAnchorAt) * clockRate;
         }
-        position = self.position + advance;
+        position = (systemPaused && self.playing) ? [self interpolatedPosition] : (self.position + advance);
     } else {
         double reportedPosition = elapsed;
         if (clockRate > 0 && timestamp) {
@@ -5018,10 +5517,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     if (self.seekRequestedAt && timestamp && self.playing) {
         NSTimeInterval age = [[NSDate date] timeIntervalSinceDate:self.seekRequestedAt];
-        if (age < 3.0) {
-            Log(@"seek clock sample age=%.2f elapsed=%.3f reported=%.3f local=%.3f",
-                age, elapsed, position, [self interpolatedPosition]);
-        } else if (!self.awaitingSeekClockCatchup) {
+        if (age >= 3.0 && !self.awaitingSeekClockCatchup) {
             self.seekRequestedAt = nil;
         }
     }
@@ -5029,6 +5525,7 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         Log(@"page part switch (%.0fs -> %.0fs); clearing stale lyrics", previousDuration, duration);
         self.pendingPartSwitch = YES;
         self.lyricsGeneration += 1;
+        LyricsSessionCancelAllTasks();
         self.lyricsLines = nil;
         self.lyricsLoading = NO;
         [self updateLyricsDisplay];
@@ -5052,7 +5549,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     // 用户刚点过播放/暂停：1.5 秒内保留乐观状态，等系统回传后再修正；
     // seek 后系统也会短暂报 0，同样不要在这段时间翻转播放按钮
     BOOL justToggled = self.lastPlayToggleAt > 0 && (now - self.lastPlayToggleAt) < 1.5;
-    if (!justToggled && !justSought) {
+    // playing 同步只让位于短 seek 窗口，不能复用 catch-up 里改写的 justSought（否则冻结最长 8s）
+    BOOL justSeekTransition = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 0.8;
+    if (!justToggled && !justSeekTransition) {
         if (systemPaused) {
             // 系统已经报暂停：快照里的倍速再是旧值也不能显示播放中
             self.playing = NO;
@@ -5101,10 +5600,27 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
 
     NSString *artworkId = dict[@"kMRMediaRemoteNowPlayingInfoArtworkIdentifier"];
-    BOOL mediaChanged = (title.length && ![title isEqualToString:self.titleText]) ||
+    NSString *contentItemId = [dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoContentItemIdentifier"] : nil;
+    // 只在媒体唯一标识前后都非空且变化时判定切到新媒体；首次异步补齐 contentItemId/artworkId 不算换媒体
+    NSString *uniqueId = [dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] isKindOfClass:[NSString class]]
+        ? dict[@"kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] : nil;
+    BOOL mediaIdentityChanged =
+        (contentItemId.length && self.lastContentItemIdentifier.length &&
+         ![contentItemId isEqualToString:self.lastContentItemIdentifier]) ||
+        (uniqueId.length && self.lastUniqueIdentifier.length &&
+         ![uniqueId isEqualToString:self.lastUniqueIdentifier]);
+    BOOL switchedToUntitled = mediaIdentityChanged && !title.length && self.titleText.length > 0;
+    BOOL mediaChanged = (title.length && ![title isEqualToString:self.titleText]) || mediaIdentityChanged ||
                         (artworkId.length && ![artworkId isEqualToString:self.artworkIdentifier]);
+    if (switchedToUntitled) {
+        self.titleText = nil;
+        self.titleIsPageFallback = NO;
+        self.artistText = artist.length ? artist : nil;
+        self.lyricsTrackKey = nil;
+    }
     // 换到新视频时也解除最小化，避免一次最小化后整场会话都不再出现
-    if (self.userCollapsed && title.length && self.titleText.length &&
+    if (browserAllows && self.userCollapsed && title.length && self.titleText.length &&
         ![title isEqualToString:self.titleText]) {
         self.userCollapsed = NO;
         Log(@"minimized state reset (new media)");
@@ -5120,6 +5636,9 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
         self.fetchedArtworkTitle = nil;
         self.lastArtworkAttemptAt = 0;
         self.artworkGeneration += 1;
+        self.pageGeneration += 1;
+        self.rate = 0;
+        if (self.speedButton && !self.barScrubbing) self.speedButton.title = @"1x";
         self.pausedProbeInterval = 5.0;
         self.pageSyncInterval = 2.0;
         self.popoverArtwork.image = nil;
@@ -5142,8 +5661,19 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
             self.artistText = artist;
         }
         self.titleText = title;
+        self.titleIsPageFallback = NO;
     }
     [self lyricsTrackDidChangeIfNeeded];
+    if (self.hasMedia && !self.titleText.length && !title.length) {
+        // 系统快照无标题且本地也没标题：用一次全标签 PickerJS 找正在播/媒体标签拿页面标题，
+        // 不激活浏览器不抢焦点（syncRateFromPage 自带 5s 同键节流），暂停态也能兜底
+        [self syncRateFromPage];
+    }
+    if (switchedToUntitled && browserAllows && [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
+        // 切到另一段不上报标题的视频：立即读一次页面标题/状态填上
+        self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
+        [self syncPageStateFromCurrentTab:NO];
+    }
     [self updateStatusItemAppearance];
     if (clockJumped) {
         // 外部 seek（例如在播放器里点后面一句歌词）：两处歌词立即跳到新位置
@@ -5153,6 +5683,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     }
     if (artworkId.length) {
         self.artworkIdentifier = artworkId;
+    }
+    if (contentItemId.length) {
+        self.lastContentItemIdentifier = contentItemId;
+    }
+    if (uniqueId.length) {
+        self.lastUniqueIdentifier = uniqueId;
     }
     NSData *artwork = dict[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
     if (artwork.length) {
@@ -5334,7 +5870,10 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
     [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
     [self.lyricsCache removeObjectForKey:self.lyricsCacheIdentity];
     self.lyricsGeneration += 1;
+    LyricsSessionCancelAllTasks();
     NSUInteger generation = self.lyricsGeneration;
+    // 清掉旧源歌词，避免禁用来源后新查询未命中时旧源歌词仍无限期挂在当前曲目上
+    self.lyricsLines = nil;
     self.lyricsLoading = YES;
     [self updateLyricsDisplay];
     // 菜单收起需要一点时间，稍等再查
@@ -5375,12 +5914,12 @@ static NSString *BrowserTabScript(NSString *appName, BrowserJSDialect dialect, N
 - (void)syncBarIdentifiersRePresenting:(BOOL)rePresent {
     NSArray<NSTouchBarItemIdentifier> *identifiers = [self barIdentifiers];
     if ([identifiers isEqualToArray:self.bar.defaultItemIdentifiers]) return;
-    BOOL wasVisible = self.presented && [[self.bar valueForKey:@"visible"] boolValue];
     self.bar.defaultItemIdentifiers = identifiers;
-    if (!rePresent || !wasVisible) return;
-    // 触控栏项目集合变了：重新挂一次，让歌词栏立即出现或消失
-    [self dismissBar];
-    [self presentBar];
+    if (!rePresent || self.terminating) return;
+    // identifiers 变化时直接更新并重挂一次（不做背靠背 dismiss+present）
+    if (self.presented) {
+        [self presentBar];
+    }
 }
 
 // 两次轮询之间按实际倍速推进位置，歌词高亮不再只靠 1 秒一跳
@@ -5457,18 +5996,20 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     NSString *cacheKey = LyricsCacheKey(artist, title, self.duration);
     // Duration is part of cache identity: the same title/artist can refer to
     // a different recording even when the visible metadata did not change.
-    if (self.lyricsTrackKey.length &&
-        LyricsStringsEqual(self.lyricsKeyTitle, title) &&
-        LyricsStringsEqual(self.lyricsKeyArtist, artist) &&
+    // 用非 nil 的 lyricsKeyTitle 作为“已评估过”标记，空标题（key 为 nil）也只评估一次，不每次 poll 重跑
+    if ((self.lyricsTrackKey.length || self.lyricsKeyTitle != nil) &&
+        LyricsStringsEqual(self.lyricsKeyTitle, title ?: @"") &&
+        LyricsStringsEqual(self.lyricsKeyArtist, artist ?: @"") &&
         LyricsStringsEqual(self.lyricsCacheIdentity, cacheKey)) {
         return;
     }
-    self.lyricsKeyTitle = title;
-    self.lyricsKeyArtist = artist;
+    self.lyricsKeyTitle = title ?: @"";
+    self.lyricsKeyArtist = artist ?: @"";
     self.lyricsTrackKey = key;
     self.lyricsCacheIdentity = cacheKey;
     self.lyricsOffsetDirty = YES;
     self.lyricsGeneration += 1;
+    LyricsSessionCancelAllTasks();
 
     // 普通视频不自动查歌词：清掉上一首的歌词，歌词位回到占位状态
     if (![self currentMediaLooksLikeMusic]) {
@@ -5514,7 +6055,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
 - (void)clearLyricsStateRePresenting:(BOOL)rePresent {
     self.lyricsGeneration += 1;
+    LyricsSessionCancelAllTasks();
     self.lyricsTrackKey = nil;
+    self.lyricsKeyTitle = nil;
+    self.lyricsKeyArtist = nil;
     self.lyricsCacheIdentity = nil;
     self.lyricsOffsetDirty = YES;
     self.lyricsLoading = NO;
@@ -5528,7 +6072,11 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 - (void)applyLyricsLines:(NSArray<LyricsLine *> *)lines source:(NSString *)source {
     if (!lines.count) return;
     if (self.lyricsCacheIdentity.length) {
-        [self.lyricsCache setObject:lines forKey:self.lyricsCacheIdentity];
+        NSUInteger cost = 1024;
+        for (LyricsLine *line in lines) {
+            cost += line.text.length * 16 + line.wordTimes.count * 48 + 256;
+        }
+        [self.lyricsCache setObject:lines forKey:self.lyricsCacheIdentity cost:cost];
         [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
     }
     self.lyricsLoading = NO;
@@ -5557,7 +6105,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     return [value isKindOfClass:[NSNumber class]] ? [value doubleValue] : 0;
 }
 
-// 当前曲目的总偏移：10 Hz 路径用它，避免每次都读两遍 NSUserDefaults
+// 当前曲目的总偏移：高频刷新路径用它，避免每次都读两遍 NSUserDefaults
 - (double)currentLyricsOffset {
     if (self.lyricsOffsetDirty) {
         self.cachedGlobalOffset = [self lyricsGlobalOffset];
@@ -5642,9 +6190,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                                               forKey:@"LyricsManualQueries"];
 }
 
-- (NSArray<NSString *> *)lyricsSearchQueriesForArtist:(NSString *)artist title:(NSString *)title {
-    NSString *manual = [self manualLyricsQueryForCurrentTrack];
-    if (manual.length) return @[ manual ];
+- (NSArray<NSString *> *)lyricsSearchQueriesForArtist:(NSString *)artist title:(NSString *)title manualQuery:(NSString *)manualQuery {
+    if (manualQuery.length) return @[ manualQuery ];
     return LyricsSearchQueries(artist, title);
 }
 
@@ -5680,6 +6227,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     [self.lyricsFailures removeObjectForKey:self.lyricsCacheIdentity];
     [self.lyricsCache removeObjectForKey:self.lyricsCacheIdentity];
     self.lyricsGeneration += 1;
+    LyricsSessionCancelAllTasks();
     NSUInteger generation = self.lyricsGeneration;
     // 先收起旧歌词，面板会显示「正在查找歌词…」而不是继续展示错误的匹配
     self.lyricsLines = nil;
@@ -5765,10 +6313,25 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         return;
     }
     value = MAX(-30.0, MIN(30.0, value));
-    [self storeLyricsDelay:value forTrack:self.lyricsTrackKey];
-    Log(@"lyrics delay: %+.2fs", value);
-    [self syncDelayControls];
-    [self applyCurrentLyricsDelay];
+    NSString *trackKey = [self.lyricsTrackKey copy];
+    self.lyricsDelayEditToken += 1;
+    NSUInteger token = self.lyricsDelayEditToken;
+    // 步进器 autorepeat 每秒几十次：文本立即更新，持久化 / 日志 / 动画重装防抖合并为 0.25s 一次
+    self.lyricsDelayField.stringValue = [NSString stringWithFormat:@"%+.2f", value];
+    void (^apply)(void) = ^{
+        if (token != self.lyricsDelayEditToken) return;
+        if (!LyricsStringsEqual(trackKey, self.lyricsTrackKey)) return;
+        [self storeLyricsDelay:value forTrack:trackKey];
+        Log(@"lyrics delay: %+.2fs", value);
+        [self syncDelayControls];
+        [self applyCurrentLyricsDelay];
+    };
+    if (sender == self.lyricsDelayStepper) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), apply);
+    } else {
+        apply();
+    }
 }
 
 - (void)globalOffsetControlChanged:(id)sender {
@@ -5778,10 +6341,22 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         return;
     }
     value = MAX(-30.0, MIN(30.0, value));
-    [self storeLyricsGlobalOffset:value];
-    Log(@"global lyrics offset: %+.2fs", value);
-    [self syncDelayControls];
-    [self applyCurrentLyricsDelay];
+    self.lyricsDelayEditToken += 1;
+    NSUInteger token = self.lyricsDelayEditToken;
+    self.globalOffsetField.stringValue = [NSString stringWithFormat:@"%+.2f", value];
+    void (^apply)(void) = ^{
+        if (token != self.lyricsDelayEditToken) return;
+        [self storeLyricsGlobalOffset:value];
+        Log(@"global lyrics offset: %+.2fs", value);
+        [self syncDelayControls];
+        [self applyCurrentLyricsDelay];
+    };
+    if (sender == self.globalOffsetStepper) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), apply);
+    } else {
+        apply();
+    }
 }
 
 // 把存储值写回菜单内的控件；没有歌词曲目时禁用逐曲输入
@@ -6050,7 +6625,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     if (!bar) return;
     // 控制条不在屏幕上时不必写滑块和视图：面板打开时这里每秒会被调用 10 次
     if (!self.presented || !self.barVisible || ![self lyricsBarEnabled]) return;
-    double duration = self.duration;
+    // 无媒体空闲态不画旧进度线、不更新滑块位置，避免“提示无媒体但进度条有值”
+    double duration = self.hasMedia ? self.duration : 0;
     bar.mediaDuration = duration;
     double progress = duration > 0 ? MIN(MAX([self interpolatedPosition] / duration, 0), 1) : 0;
     bar.progress = progress;
@@ -6123,6 +6699,9 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     if (!title.length) return;
     NSString *artist = self.artistText ?: @"";
     double duration = self.duration;
+    // 在主线程一次性取出手动搜索词并复制，后台回调不再碰 self.manualLyricsQueries / lyricsTrackKey
+    NSString *manualQuery = [[self manualLyricsQueryForCurrentTrack] copy] ?: @"";
+    BOOL manualLookup = manualQuery.length > 0;
     NSArray<NSString *> *variants = LyricsTitleVariants(title);
     NSString *cleanedTitle = LyricsCleanTitle(title);
     if (!cleanedTitle.length) cleanedTitle = title;
@@ -6132,7 +6711,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     Log(@"lyrics: looking up \"%@\" / \"%@\" (%.0fs) via %@", cleanedTitle, artist, duration,
         names.count ? [names componentsJoinedByString:@" → "] : @"(all sources disabled)");
     if (!sources.count) {
-        [self markLyricsLookupFailed];
+        self.lyricsLoading = NO;
+        [self updateLyricsDisplay];
         return;
     }
 
@@ -6147,6 +6727,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     __block BOOL failed = NO;
     __block BOOL deadlinePassed = NO;
     __block NSUInteger finished = 0;
+    __block NSUInteger networkFailedCount = 0;
     NSUInteger sourceCount = sources.count;
 
     void (^applyBest)(void) = ^{
@@ -6155,11 +6736,13 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         [self applyLyricsLines:bestLines source:bestName];
     };
 
-    void (^evaluate)(NSArray<LyricsLine *> *, NSString *, double, NSUInteger) =
-        ^(NSArray<LyricsLine *> *lines, NSString *name, double score, NSUInteger index) {
+    void (^evaluate)(NSArray<LyricsLine *> *, NSString *, double, NSUInteger, BOOL) =
+        ^(NSArray<LyricsLine *> *lines, NSString *name, double score, NSUInteger index, BOOL networkFailed) {
         if (generation != self.lyricsGeneration) return;
         finished += 1;
-        BOOL usable = lines.count > 0 && LyricsLinesHaveDisplayableText(lines);
+        if (networkFailed && !lines.count) networkFailedCount += 1;
+        BOOL usable = lines.count > 0 && LyricsLinesHaveDisplayableText(lines) &&
+                      (manualLookup || score >= 0.9);
         if (usable) {
             BOOL wordTiming = LyricsLinesHaveWordTiming(lines);
             if (LyricsCandidateBetter(score, wordTiming, index, bestScore, bestWordTiming, bestIndex)) {
@@ -6174,7 +6757,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         if (!applied && deadlinePassed) applyBest();
         if (!failed && finished >= sourceCount && !applied && !bestLines) {
             failed = YES;
-            [self markLyricsLookupFailed];
+            [self markLyricsLookupFailedWithNetworkError:networkFailedCount > 0];
         }
     };
 
@@ -6184,13 +6767,13 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         deadlinePassed = YES;
         applyBest();
     });
-    // 兜底：极端情况下所有源都长时间不回调，也不能让面板一直停在“正在查找”
+    // 兜底：极端情况下所有源都长时间不回调，也不能让面板一直停在“正在查找”；超时不写 10 分钟失败黑名单
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (generation != self.lyricsGeneration) return;
         if (!applied && !bestLines && !failed) {
             failed = YES;
-            [self markLyricsLookupFailed];
+            [self markLyricsLookupFailedWithNetworkError:YES];
         }
     });
 
@@ -6202,65 +6785,82 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                        duration:duration
                        variants:variants
                        rawTitle:title
+                    manualQuery:manualQuery
                      generation:generation
-                     completion:^(NSArray<LyricsLine *> *lines, NSString *name, double score) {
-            evaluate(lines, name, score, index);
+                     completion:^(NSArray<LyricsLine *> *lines, NSString *name, double score, BOOL networkFailed) {
+            evaluate(lines, name, score, index, networkFailed);
         }];
     }
 }
 
-- (void)markLyricsLookupFailed {
-    if (self.lyricsCacheIdentity.length) {
-        if (self.lyricsFailures.count > 300) [self.lyricsFailures removeAllObjects];
-        self.lyricsFailures[self.lyricsCacheIdentity] = @([NSDate timeIntervalSinceReferenceDate]);
+- (void)markLyricsLookupFailedWithNetworkError:(BOOL)networkError {
+    // 只有来源正常响应但确实没匹配才记 10 分钟冷却；断网/超时/5xx 不写黑名单，网络恢复后切回即可重查
+    if (!networkError && self.lyricsCacheIdentity.length) {
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        if (self.lyricsFailures.count > 300) {
+            for (NSString *key in [self.lyricsFailures allKeys]) {
+                if (now - [self.lyricsFailures[key] doubleValue] > 600) {
+                    [self.lyricsFailures removeObjectForKey:key];
+                }
+            }
+        }
+        self.lyricsFailures[self.lyricsCacheIdentity] = @(now);
     }
     self.lyricsLoading = NO;
     [self updateLyricsDisplay];
-    Log(@"lyrics: no match for \"%@\"", [self lyricsTitle] ?: @"");
+    if (networkError) Log(@"lyrics: network/timeout failure for \"%@\"", [self lyricsTitle] ?: @"");
+    else Log(@"lyrics: no match for \"%@\"", [self lyricsTitle] ?: @"");
 }
 
-// 启动单个源的查询；结果统一通过 completion(lines, source, score) 回调
+// 启动单个源的查询；结果统一通过 completion(lines, source, score, networkFailed) 在主线程回调
 - (void)startLyricsSource:(NSString *)source
                     title:(NSString *)title
                    artist:(NSString *)artist
                  duration:(double)duration
                  variants:(NSArray<NSString *> *)variants
                  rawTitle:(NSString *)rawTitle
+              manualQuery:(NSString *)manualQuery
                generation:(NSUInteger)generation
-               completion:(void (^)(NSArray<LyricsLine *> *, NSString *, double))completion {
+               completion:(void (^)(NSArray<LyricsLine *> *, NSString *, double, BOOL))completion {
     Log(@"lyrics: trying %@", LyricsSourceName(source));
     if ([source isEqualToString:kLyricsSourceLRCLIB]) {
         [self lrclibLookupTitle:title artist:artist duration:duration variants:variants
-                       rawTitle:rawTitle generation:generation completion:completion];
+                       rawTitle:rawTitle manualQuery:manualQuery generation:generation completion:completion];
     } else if ([source isEqualToString:kLyricsSourceNetEase]) {
         [self neteaseLookupTitle:title artist:artist duration:duration variants:variants
-                        rawTitle:rawTitle generation:generation completion:completion];
+                        rawTitle:rawTitle manualQuery:manualQuery generation:generation completion:completion];
     } else if ([source isEqualToString:kLyricsSourceQQ]) {
         [self qqLookupTitle:title artist:artist duration:duration variants:variants
-                   rawTitle:rawTitle generation:generation completion:completion];
+                   rawTitle:rawTitle manualQuery:manualQuery generation:generation completion:completion];
     } else if ([source isEqualToString:kLyricsSourceKugou]) {
         [self kugouLookupTitle:title artist:artist duration:duration variants:variants
-                      rawTitle:rawTitle generation:generation completion:completion];
+                      rawTitle:rawTitle manualQuery:manualQuery generation:generation completion:completion];
     } else {
-        completion(nil, LyricsSourceName(source), 0);
+        completion(nil, LyricsSourceName(source), 0, NO);
     }
 }
 
-// 通用的 JSON 请求：结果在后台队列回调，由调用方自己切回主线程
-- (void)lyricsJSONRequest:(NSURLRequest *)request completion:(void (^)(id json, NSInteger status))completion {
-    NSURLSessionDataTask *task = [NetworkSession() dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger status = 0;
-            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                status = ((NSHTTPURLResponse *)response).statusCode;
-            }
-            if (error || !data.length || data.length > 2 * 1024 * 1024) {
-                completion(nil, status);
-                return;
-            }
-            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            completion(json, status);
-        }];
+// 歌词专用 JSON 请求：结果在并发后台队列回调，由 finish 切回主线程；
+// generation 过期时直接丢弃，不再回调也不再解析。完成块里收到 status 非 2xx 时区分网络类失败。
+- (void)lyricsJSONRequest:(NSURLRequest *)request
+               generation:(NSUInteger)generation
+               completion:(void (^)(id json, NSInteger status, BOOL networkFailed))completion {
+    LyricsTaskContext *context = [[LyricsTaskContext alloc] init];
+    context.data = [NSMutableData dataWithCapacity:65536];
+    NSURLSessionDataTask *task = [LyricsSession() dataTaskWithRequest:request];
+    context.task = task;
+    context.finish = ^(NSData *data, NSInteger status, NSError *error, BOOL tooLarge) {
+        if (generation != self.lyricsGeneration) return;
+        BOOL networkFailed = (error != nil || tooLarge || status == 0 || status == 408 || status == 429 || status >= 500);
+        if (error || tooLarge || status < 200 || status >= 400 || !data.length ||
+            data.length > kLyricsMaxResponseBytes) {
+            completion(nil, status, networkFailed);
+            return;
+        }
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        completion(json, status, networkFailed);
+    };
+    [LyricsSessionDelegateInstance() registerContext:context];
     [task resume];
 }
 
@@ -6288,39 +6888,47 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                  duration:(double)duration
                  variants:(NSArray<NSString *> *)variants
                  rawTitle:(NSString *)rawTitle
+              manualQuery:(NSString *)manualQuery
                generation:(NSUInteger)generation
-               completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+               completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score, BOOL networkFailed))completion {
+    LyricsLookupState *state = [[LyricsLookupState alloc] init];
+    BOOL manual = manualQuery.length > 0;
+    __block BOOL finishCalled = NO;
     void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
+        BOOL netFailed = state.hadNetworkError;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source, score);
+            if (finishCalled) return;
+            finishCalled = YES;
+            completion(lines, source, score, netFailed);
         });
     };
 
     void (^searchAll)(void) = ^{
-        [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle]
+        [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle manualQuery:manualQuery]
                          index:0
                     generation:generation
                        attempt:^(NSString *query, void (^next)(void)) {
             NSURL *url = LyricsURL(@"lrclib.net", @"/api/search",
                                    @[ [NSURLQueryItem queryItemWithName:@"q" value:query] ]);
             if (!url) {
-                finish(nil, @"LRCLIB", 0);
+                next();
                 return;
             }
             NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
             request.timeoutInterval = 12;
             [request setValue:LyricsUserAgent() forHTTPHeaderField:@"User-Agent"];
-            [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+            [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
                 (void)status;
                 if (generation != self.lyricsGeneration) return;
+                if (networkFailed) state.hadNetworkError = YES;
                 if (![json isKindOfClass:[NSArray class]]) {
-                    finish(nil, @"LRCLIB", 0);
+                    // 网络错误与本地解析失败都继续尝试剩余搜索词，不因第一个请求抖动放弃整源
+                    next();
                     return;
                 }
                 double bestScore = 0;
                 NSString *bestLyrics = nil;
                 NSString *bestName = nil;
-                BOOL manual = [self manualLyricsQueryForCurrentTrack].length > 0;
                 for (id item in (NSArray *)json) {
                     if (![item isKindOfClass:[NSDictionary class]]) continue;
                     NSDictionary *entry = item;
@@ -6350,9 +6958,9 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                     next();
                     return;
                 }
-                Log(@"lyrics: LRCLIB search hit \"%@\" (score %.2f)", bestName, bestScore);
                 NSArray<LyricsLine *> *lines = ParseSyncedLyrics(bestLyrics);
-                if (lines.count) {
+                if (LyricsLinesHaveDisplayableText(lines)) {
+                    Log(@"lyrics: LRCLIB search hit \"%@\" (score %.2f)", bestName, bestScore);
                     finish(lines, @"LRCLIB", bestScore);
                 } else {
                     next();
@@ -6365,7 +6973,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
     // 精确接口要求 artist_name 非空；网页视频通常没有歌手，直接走搜索。
     // 手动搜索时也跳过精确接口，避免又用系统标题/歌手把用户指定的查询覆盖掉
-    if (!artist.length || !title.length || [self manualLyricsQueryForCurrentTrack].length) {
+    if (!artist.length || !title.length || manual) {
         searchAll();
         return;
     }
@@ -6385,8 +6993,9 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.timeoutInterval = 12;
     [request setValue:LyricsUserAgent() forHTTPHeaderField:@"User-Agent"];
-    [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+    [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
         if (generation != self.lyricsGeneration) return;
+        if (networkFailed) state.hadNetworkError = YES;
         if (status == 200 && [json isKindOfClass:[NSDictionary class]]) {
             NSDictionary *dict = json;
             NSString *synced = dict[@"syncedLyrics"];
@@ -6394,11 +7003,14 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             BOOL isInstrumental = [instrumental isKindOfClass:[NSNumber class]] && [instrumental boolValue];
             if ([synced isKindOfClass:[NSString class]] && synced.length && !isInstrumental) {
                 NSArray<LyricsLine *> *lines = ParseSyncedLyrics(synced);
-                if (lines.count) {
-                    Log(@"lyrics: LRCLIB get hit \"%@\"", dict[@"trackName"] ?: title);
-                    NSString *hitTitle = dict[@"trackName"] ?: title;
-                    NSString *hitArtist = dict[@"artistName"] ?: artist;
-                    double hitScore = LyricsMatchScore(hitTitle, hitArtist, duration, variants, artist, duration);
+                NSString *hitTitle = [dict[@"trackName"] isKindOfClass:[NSString class]] ? dict[@"trackName"] : title;
+                NSString *hitArtist = [dict[@"artistName"] isKindOfClass:[NSString class]] ? dict[@"artistName"] : artist;
+                double candidateDuration = [dict[@"duration"] isKindOfClass:[NSNumber class]]
+                    ? [dict[@"duration"] doubleValue] : duration;
+                double hitScore = LyricsMatchScore(hitTitle, hitArtist, candidateDuration,
+                                                   variants, artist, duration);
+                if (LyricsLinesHaveDisplayableText(lines) && (manual || hitScore >= 0.9)) {
+                    Log(@"lyrics: LRCLIB get hit \"%@\" (score %.2f)", hitTitle ?: title, hitScore);
                     finish(lines, @"LRCLIB", hitScore);
                     return;
                 }
@@ -6414,15 +7026,22 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                   duration:(double)duration
                   variants:(NSArray<NSString *> *)variants
                   rawTitle:(NSString *)rawTitle
+               manualQuery:(NSString *)manualQuery
                 generation:(NSUInteger)generation
-                completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+                completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score, BOOL networkFailed))completion {
+    LyricsLookupState *state = [[LyricsLookupState alloc] init];
+    BOOL manual = manualQuery.length > 0;
+    __block BOOL finishCalled = NO;
     void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
+        BOOL netFailed = state.hadNetworkError;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source, score);
+            if (finishCalled) return;
+            finishCalled = YES;
+            completion(lines, source, score, netFailed);
         });
     };
 
-    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle]
+    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle manualQuery:manualQuery]
                      index:0
                 generation:generation
                    attempt:^(NSString *query, void (^next)(void)) {
@@ -6438,9 +7057,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                           LyricsFormEscape(query)];
         request.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
 
-        [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+        [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
             (void)status;
             if (generation != self.lyricsGeneration) return;
+            if (networkFailed) state.hadNetworkError = YES;
             NSArray *songs = nil;
             if ([json isKindOfClass:[NSDictionary class]]) {
                 id result = json[@"result"];
@@ -6457,7 +7077,6 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             double bestScore = 0;
             NSNumber *bestID = nil;
             NSString *bestName = nil;
-            BOOL manual = [self manualLyricsQueryForCurrentTrack].length > 0;
             for (id item in songs) {
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSDictionary *song = item;
@@ -6511,8 +7130,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             [lyricRequest setValue:@"https://music.163.com/" forHTTPHeaderField:@"Referer"];
             [lyricRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
            forHTTPHeaderField:@"User-Agent"];
-            [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+            [self lyricsJSONRequest:lyricRequest generation:generation completion:^(id lyricJSON, NSInteger lyricStatus, BOOL networkFailed) {
                 (void)lyricStatus;
+                if (generation != self.lyricsGeneration) return;
+                if (networkFailed) state.hadNetworkError = YES;
                 NSString *yrc = nil;
                 NSString *klyric = nil;
                 NSString *lrc = nil;
@@ -6543,7 +7164,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                     lines = ParseSyncedLyrics(lrc);
                     format = @"LRC";
                 }
-                if (lines.count) {
+                if (LyricsLinesHaveDisplayableText(lines)) {
                     Log(@"lyrics: NetEase hit \"%@\" (score %.2f, %@)", bestName, bestScore, format);
                     finish(lines, @"NetEase", bestScore);
                 } else {
@@ -6562,15 +7183,22 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
              duration:(double)duration
              variants:(NSArray<NSString *> *)variants
              rawTitle:(NSString *)rawTitle
+          manualQuery:(NSString *)manualQuery
            generation:(NSUInteger)generation
-           completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+           completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score, BOOL networkFailed))completion {
+    LyricsLookupState *state = [[LyricsLookupState alloc] init];
+    BOOL manual = manualQuery.length > 0;
+    __block BOOL finishCalled = NO;
     void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
+        BOOL netFailed = state.hadNetworkError;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source, score);
+            if (finishCalled) return;
+            finishCalled = YES;
+            completion(lines, source, score, netFailed);
         });
     };
 
-    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle]
+    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle manualQuery:manualQuery]
                      index:0
                 generation:generation
                    attempt:^(NSString *query, void (^next)(void)) {
@@ -6589,9 +7217,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         [request setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
         [request setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
        forHTTPHeaderField:@"User-Agent"];
-        [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+        [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
             (void)status;
             if (generation != self.lyricsGeneration) return;
+            if (networkFailed) state.hadNetworkError = YES;
             NSArray *songs = nil;
             if ([json isKindOfClass:[NSDictionary class]]) {
                 id data = json[@"data"];
@@ -6612,7 +7241,6 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             NSString *bestMID = nil;
             NSString *bestSongID = nil;
             NSString *bestName = nil;
-            BOOL manual = [self manualLyricsQueryForCurrentTrack].length > 0;
             for (id item in songs) {
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSDictionary *song = item;
@@ -6666,7 +7294,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                     [NSURLQueryItem queryItemWithName:@"g_tk" value:@"5381"],
                 ]);
                 if (!lyricURL) {
-                    finish(nil, @"QQ Music", 0);
+                    next();
                     return;
                 }
                 NSMutableURLRequest *lyricRequest = [NSMutableURLRequest requestWithURL:lyricURL];
@@ -6674,15 +7302,17 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                 [lyricRequest setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
                 [lyricRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
                forHTTPHeaderField:@"User-Agent"];
-                [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+                [self lyricsJSONRequest:lyricRequest generation:generation completion:^(id lyricJSON, NSInteger lyricStatus, BOOL networkFailed) {
                     (void)lyricStatus;
+                    if (generation != self.lyricsGeneration) return;
+                    if (networkFailed) state.hadNetworkError = YES;
                     NSString *lrc = nil;
                     if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
                         [lyricJSON[@"lyric"] isKindOfClass:[NSString class]]) {
                         lrc = lyricJSON[@"lyric"];
                     }
                     NSArray<LyricsLine *> *lines = ParseSyncedLyrics(lrc);
-                    if (lines.count) {
+                    if (LyricsLinesHaveDisplayableText(lines)) {
                         Log(@"lyrics: QQ Music hit \"%@\" (score %.2f, LRC)", bestName, bestScore);
                         finish(lines, @"QQ Music", bestScore);
                     } else {
@@ -6718,9 +7348,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             [qrcRequest setValue:@"https://y.qq.com/" forHTTPHeaderField:@"Referer"];
             [qrcRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
            forHTTPHeaderField:@"User-Agent"];
-            [self lyricsJSONRequest:qrcRequest completion:^(id qrcJSON, NSInteger qrcStatus) {
+            [self lyricsJSONRequest:qrcRequest generation:generation completion:^(id qrcJSON, NSInteger qrcStatus, BOOL networkFailed) {
                 (void)qrcStatus;
                 if (generation != self.lyricsGeneration) return;
+                if (networkFailed) state.hadNetworkError = YES;
                 NSString *hex = nil;
                 if ([qrcJSON isKindOfClass:[NSDictionary class]]) {
                     id req = qrcJSON[@"req"];
@@ -6759,15 +7390,22 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                 duration:(double)duration
                 variants:(NSArray<NSString *> *)variants
                 rawTitle:(NSString *)rawTitle
+             manualQuery:(NSString *)manualQuery
               generation:(NSUInteger)generation
-              completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score))completion {
+              completion:(void (^)(NSArray<LyricsLine *> *, NSString *source, double score, BOOL networkFailed))completion {
+    LyricsLookupState *state = [[LyricsLookupState alloc] init];
+    BOOL manual = manualQuery.length > 0;
+    __block BOOL finishCalled = NO;
     void (^finish)(NSArray *, NSString *, double) = ^(NSArray<LyricsLine *> *lines, NSString *source, double score) {
+        BOOL netFailed = state.hadNetworkError;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(lines, source, score);
+            if (finishCalled) return;
+            finishCalled = YES;
+            completion(lines, source, score, netFailed);
         });
     };
 
-    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle]
+    [self tryLyricsQueries:[self lyricsSearchQueriesForArtist:artist title:rawTitle manualQuery:manualQuery]
                      index:0
                 generation:generation
                    attempt:^(NSString *query, void (^next)(void)) {
@@ -6782,7 +7420,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             [NSURLQueryItem queryItemWithName:@"privilege_filter" value:@"0"],
         ]);
         if (!url) {
-            finish(nil, @"Kugou Music", 0);
+            next();
             return;
         }
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -6790,9 +7428,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         [request setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
        forHTTPHeaderField:@"User-Agent"];
         [request setValue:@"https://www.kugou.com/" forHTTPHeaderField:@"Referer"];
-        [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+        [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
             (void)status;
             if (generation != self.lyricsGeneration) return;
+            if (networkFailed) state.hadNetworkError = YES;
             NSArray *songs = nil;
             if ([json isKindOfClass:[NSDictionary class]]) {
                 id data = json[@"data"];
@@ -6809,7 +7448,6 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             double bestScore = 0;
             NSDictionary *bestSong = nil;
             NSString *bestName = nil;
-            BOOL manual = [self manualLyricsQueryForCurrentTrack].length > 0;
             for (id item in songs) {
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSDictionary *song = item;
@@ -6849,6 +7487,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                               artist:artist
                             variants:variants
                               manual:manual
+                              state:state
                           generation:generation
                               finish:finish
                                 next:next];
@@ -6866,6 +7505,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                     artist:(NSString *)artist
                   variants:(NSArray<NSString *> *)variants
                     manual:(BOOL)manual
+                     state:(LyricsLookupState *)state
                 generation:(NSUInteger)generation
                     finish:(void (^)(NSArray<LyricsLine *> *, NSString *, double))finish
                       next:(void (^)(void))next {
@@ -6891,9 +7531,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     [request setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
    forHTTPHeaderField:@"User-Agent"];
     [request setValue:@"https://www.kugou.com/" forHTTPHeaderField:@"Referer"];
-    [self lyricsJSONRequest:request completion:^(id json, NSInteger status) {
+    [self lyricsJSONRequest:request generation:generation completion:^(id json, NSInteger status, BOOL networkFailed) {
         (void)status;
         if (generation != self.lyricsGeneration) return;
+        if (networkFailed) state.hadNetworkError = YES;
         NSArray *candidates = nil;
         if ([json isKindOfClass:[NSDictionary class]] &&
             [json[@"candidates"] isKindOfClass:[NSArray class]]) {
@@ -6973,9 +7614,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             [lrcRequest setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
            forHTTPHeaderField:@"User-Agent"];
             [lrcRequest setValue:@"https://www.kugou.com/" forHTTPHeaderField:@"Referer"];
-            [self lyricsJSONRequest:lrcRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+            [self lyricsJSONRequest:lrcRequest generation:generation completion:^(id lyricJSON, NSInteger lyricStatus, BOOL networkFailed) {
                 (void)lyricStatus;
                 if (generation != self.lyricsGeneration) return;
+                if (networkFailed) state.hadNetworkError = YES;
                 NSString *content = nil;
                 if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
                     [lyricJSON[@"content"] isKindOfClass:[NSString class]]) {
@@ -7003,9 +7645,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             }];
         };
 
-        [self lyricsJSONRequest:lyricRequest completion:^(id lyricJSON, NSInteger lyricStatus) {
+        [self lyricsJSONRequest:lyricRequest generation:generation completion:^(id lyricJSON, NSInteger lyricStatus, BOOL networkFailed) {
             (void)lyricStatus;
             if (generation != self.lyricsGeneration) return;
+            if (networkFailed) state.hadNetworkError = YES;
             NSString *content = nil;
             if ([lyricJSON isKindOfClass:[NSDictionary class]] &&
                 [lyricJSON[@"content"] isKindOfClass:[NSString class]]) {
@@ -7064,8 +7707,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     // 以当前插值位置为准重新锚定，避免暂停瞬间歌词进度跳到旧轮询点
     self.position = [self interpolatedPosition];
     self.positionAnchorAt = now;
+    // 保留验证可用的 Toggle 命令与乐观状态路径
     SendMediaCommand(2, nil);
-    // 立刻本地翻转图标，避免等系统回传状态造成延迟
     self.playing = !self.playing;
     self.pagePlaying = self.playing;
     self.lastPlaying = self.playing;
@@ -7086,15 +7729,25 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         self.playing = initial;
         self.pagePlaying = initial;
         self.lastPlaying = initial;
+        self.lastPlayToggleAt = now;
         [self updatePlayButtonState];
         [self updateLyricsDisplay];
         [self refreshFastTimer];
+        NSTimeInterval toggleMark = self.lastPlayToggleAt;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            if (self.lastPlayToggleAt != toggleMark) return;
             SendMediaCommand(restore, nil);
         });
         Log(@"double play tap; restore %@ and jump", initial ? @"playing" : @"paused");
         [self jumpToNowPlaying:sender];
+    } else {
+        // 0.5s 后补查一次系统真实状态：若 Toggle 被吞掉（无状态通知），不必等到 4s 轮询才纠正
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self.screenAsleep || self.terminating) return;
+            [self poll];
+        });
     }
 }
 
@@ -7111,23 +7764,30 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     if (self.duration <= 0) return;
     target = MAX(0, MIN(target, self.duration));
 
-    // 浏览器媒体优先用页面里的 currentTime 跳转：比系统 seek 命令更平滑，
-    // 不会让播放器进入暂停/恢复状态；失败或找不到视频再回退系统命令
+    // 保持原版页面 seek 路径（当前标签 PickerJS + 0.5s MR 兜底），速度、目标标签和手感不变；
+    // 仅增加代次与原子互斥：已超时兜底或已被新 seek 取代的排队脚本不再执行 v.currentTime= 回跳进度
     BOOL tryPageSeek = [self browserMediaSource] && [self pageControlBundleID].length > 0;
     if (tryPageSeek) {
+        self.seekRequestGeneration += 1;
+        NSUInteger seekGeneration = self.seekRequestGeneration;
         NSString *action = [NSString stringWithFormat:@"v.currentTime=%g;", target];
-        __block BOOL handled = NO;
-        // 页面脚本 0.5 秒内没结果就退回系统命令，避免 AppleScript 卡住时 seek 迟迟不生效
+        __block _Atomic BOOL handled = NO;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (handled) return;
-            handled = YES;
-            NSString *key = PlaybackPositionOptionKey();
-            SendMediaCommand(24, @{ key: @(target) });
+            if (seekGeneration != self.seekRequestGeneration) return;
+            if (!atomic_exchange(&handled, YES)) {
+                SendMediaCommand(24, @{ PlaybackPositionOptionKey(): @(target) });
+            }
         });
-        [self runBrowserJS:PickerJS(action) allTabs:NO userInitiated:NO completion:^(NSString *result) {
-            if (handled) return;
-            handled = YES;
+        [self runBrowserJS:PickerJS(action)
+                   allTabs:NO
+             userInitiated:NO
+             shouldExecute:^BOOL {
+                 return !atomic_load(&handled) && seekGeneration == self.seekRequestGeneration;
+             }
+                completion:^(NSString *result) {
+            if (seekGeneration != self.seekRequestGeneration) return;
+            if (atomic_exchange(&handled, YES)) return;
             if (!result.length || [result isEqualToString:@"none"]) {
                 NSString *key = PlaybackPositionOptionKey();
                 SendMediaCommand(24, @{ key: @(target) });
@@ -7160,7 +7820,18 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     // 全标签页模式先跳过暂停的视频，只改正在播放的那个；都没有播放时再回退当前标签
     [self runBrowserJS:PickerJS(SpeedCycleAction(YES)) allTabs:YES userInitiated:YES completion:^(NSString *result) {
         Log(@"cycleSpeed -> %@", result ?: @"(nil)");
-        if (!result.length || [result isEqualToString:@"none"]) return;
+        // result == nil 说明 AppleScript 已报错并走了 handleBrowserJSError（含权限弹窗）；
+        // 全标签内层 try 会吞掉权限/JS 开关错误返回 "none"：回退到不吞错的当前标签脚本让错误显形并触发提示
+        if (!result.length) return;
+        if ([result isEqualToString:@"none"]) {
+            [self runBrowserJS:PickerJS(SpeedCycleAction(NO)) allTabs:NO userInitiated:YES completion:^(NSString *frontResult) {
+                Log(@"cycleSpeed front fallback -> %@", frontResult ?: @"(nil)");
+                if (frontResult.length && ![frontResult isEqualToString:@"none"]) {
+                    [self updateRateFromResult:frontResult];
+                }
+            }];
+            return;
+        }
 
         NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
         BOOL paused = parts.count >= 2 && [parts[1] isEqualToString:@"paused"];
@@ -7182,7 +7853,16 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     self.pageSyncInterval = 2.0;
     [self runBrowserJS:PickerJS(SpeedSetAction(rate, YES)) allTabs:YES userInitiated:YES completion:^(NSString *result) {
         Log(@"setSpeedPreset %g -> %@", rate, result ?: @"(nil)");
-        if (!result.length || [result isEqualToString:@"none"]) return;
+        if (!result.length) return;
+        if ([result isEqualToString:@"none"]) {
+            [self runBrowserJS:PickerJS(SpeedSetAction(rate, NO)) allTabs:NO userInitiated:YES completion:^(NSString *frontResult) {
+                Log(@"setSpeedPreset front fallback -> %@", frontResult ?: @"(nil)");
+                if (frontResult.length && ![frontResult isEqualToString:@"none"]) {
+                    [self updateRateFromResult:frontResult];
+                }
+            }];
+            return;
+        }
 
         NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
         BOOL paused = parts.count >= 2 && [parts[1] isEqualToString:@"paused"];
@@ -7219,7 +7899,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                  "          set r to (do JavaScript \"%@\" in current tab of front window)\n"
                  "        end timeout\n"
                  "        if r is not \"none\" and r is not \"\" then\n"
-                 "          if r contains \"|playing|\" then return r\n"
+                 "          if r is \"media\" then return \"media\"\n          if r contains \"|playing|\" then return r\n"
                  "          set fallbackResult to r\n"
                  "        end if\n"
                  "      end try\n"
@@ -7236,7 +7916,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
                  "              set r to (do JavaScript \"%@\" in t)\n"
                  "            end timeout\n"
                  "            if r is not \"none\" and r is not \"\" then\n"
-                 "              if r contains \"|playing|\" then return r\n"
+                 "              if r is \"media\" then return \"media\"\n          if r contains \"|playing|\" then return r\n"
                  "              if fallbackResult is \"\" then set fallbackResult to r\n"
                  "            end if\n"
                  "          end try\n"
@@ -7268,7 +7948,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
              "          set r to (execute active tab of front window javascript \"%@\")\n"
              "        end timeout\n"
              "        if r is not \"none\" and r is not \"\" then\n"
-             "          if r contains \"|playing|\" then return r\n"
+             "          if r is \"media\" then return \"media\"\n          if r contains \"|playing|\" then return r\n"
              "          set fallbackResult to r\n"
              "        end if\n"
              "      end try\n"
@@ -7285,7 +7965,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
              "              set r to (execute t javascript \"%@\")\n"
              "            end timeout\n"
              "            if r is not \"none\" and r is not \"\" then\n"
-             "              if r contains \"|playing|\" then return r\n"
+             "              if r is \"media\" then return \"media\"\n          if r contains \"|playing|\" then return r\n"
              "              if fallbackResult is \"\" then set fallbackResult to r\n"
              "            end if\n"
              "          end try\n"
@@ -7329,6 +8009,16 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
              allTabs:(BOOL)allTabs
        userInitiated:(BOOL)userInitiated
           completion:(void (^)(NSString *result))completion {
+    [self runBrowserJS:js allTabs:allTabs userInitiated:userInitiated shouldExecute:nil completion:completion];
+}
+
+// shouldExecute 在 browserJSQueue 上、真正 executeAndReturnError: 之前调用（只读原子状态），
+// 返回 NO 时脚本不落地执行，直接回 completion(nil)；nil 表示不做执行前拦截（原有所有调用行为不变）
+- (void)runBrowserJS:(NSString *)js
+             allTabs:(BOOL)allTabs
+       userInitiated:(BOOL)userInitiated
+       shouldExecute:(BOOL (^)(void))shouldExecute
+          completion:(void (^)(NSString *result))completion {
     NSString *bundleID = [self pageControlBundleID];
     NSDictionary *info = BrowserInfo(bundleID);
     if (!info) {
@@ -7362,6 +8052,12 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
     // NSAppleScript 只能串行使用；统一放到后台队列，避免卡住主线程和轮询
     dispatch_async(self.browserJSQueue, ^{
+        if (shouldExecute && !shouldExecute()) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(nil);
+            });
+            return;
+        }
         NSAppleScript *script = [self compiledScriptForSource:source];
         NSDictionary *error = nil;
         NSAppleEventDescriptor *result = [script executeAndReturnError:&error];
@@ -7431,18 +8127,15 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         return;
     }
 
-    // 浏览器没有 AppleScript JavaScript 通道：记下来，之后只走系统媒体命令
-    if ([lower containsString:@"expected"] || [lower containsString:@"doesn’t understand"] ||
-        [lower containsString:@"doesn't understand"] || [lower containsString:@"can’t get"] ||
-        [lower containsString:@"can't get"] || [lower containsString:@"syntax error"] ||
-        [lower containsString:@"not supported"] || [lower containsString:@"unsupported"] ||
-        [lower containsString:@"预期"] || [lower containsString:@"預期"] ||
-        [lower containsString:@"不理解"] || [lower containsString:@"不能获得"] ||
-        [lower containsString:@"不能獲得"] || [lower containsString:@"无法获得"] ||
-        [lower containsString:@"無法獲得"] || [lower containsString:@"无法取得"] ||
-        [lower containsString:@"無法取得"] || [lower containsString:@"语法错误"] ||
-        [lower containsString:@"語法錯誤"] || [lower containsString:@"不支持"] ||
-        [lower containsString:@"不支援"]) {
+    // 只有明确的“不理解 do JavaScript / execute javascript 命令”（-1708）才判定浏览器没有 JS 桥。
+    // 去掉 expected（会误中 Unexpected）、can't get（关标签瞬间 -1728）、syntax error 等宽泛词，
+    // 防止一次普通 DOM 报错把浏览器永久拉黑到重启
+    BOOL bridgeMissing = (code == -1708 &&
+        ([lower containsString:@"javascript"] || [lower containsString:@"execute"] ||
+         [lower containsString:@"understand"] || [lower containsString:@"不理解"])) ||
+        [lower containsString:@"doesn't understand the message"] ||
+        [lower containsString:@"doesn’t understand the message"];
+    if (bridgeMissing) {
         [self.jsUnsupportedBrowsers addObject:bundleID];
         Log(@"%@ has no AppleScript JS bridge; page control disabled for it", name);
         return;
@@ -7601,23 +8294,28 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 - (void)syncPageStateFromCurrentTab:(BOOL)usePagePlaying {
     if (self.pageStateSyncInFlight) return;
     self.pageStateSyncInFlight = YES;
-    NSUInteger generation = self.artworkGeneration;
+    // 用 pageGeneration 而不是 artworkGeneration：封面 ID 补齐/变化不应作废在途倍速与分集读取
+    NSUInteger generation = self.pageGeneration;
     [self runBrowserJS:PageStateJS() allTabs:NO userInitiated:NO completion:^(NSString *result) {
         self.pageStateSyncInFlight = NO;
-        if (generation != self.artworkGeneration) return;
+        if (generation != self.pageGeneration) return;
         if (!result) {
-            // JS 通道不可用（如未允许 Apple 事件 JS）：降低重试频率，避免日志刷屏
-            self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate] + 30.0;
+            // JS 通道不可用（如未允许 Apple 事件 JS）：拉长间隔降低重试频率，不篡改 lastPageSyncAt 时间戳
+            self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 15.0);
             return;
         }
         if (!result.length || [result isEqualToString:@"none"]) {
-            // 页面上没有可读的 video：同样逐次退避，别每 2 秒白跑一次脚本
+            // 页面上没有可读媒体元素：同样逐次退避，暂停探测也按 5→10→20→30s 退避
             if (!usePagePlaying && !self.popover.isShown) {
                 self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 10.0);
             }
-            // 当前标签页没有视频，但系统仍说在播放：可能只是切到了别的标签页，
-            // 也可能是一场已经关掉的僵尸会话。查一遍所有标签页再下结论
-            [self verifyNowPlayingSessionAgainstPageForce:NO];
+            if (usePagePlaying) {
+                self.pausedProbeInterval = MIN(self.pausedProbeInterval * 2.0, 30.0);
+            }
+            // 只在系统仍报“播放中”时去全标签校验僵尸会话；暂停状态不反复扫标签误伤合法暂停会话
+            if (self.playing) {
+                [self verifyNowPlayingSessionAgainstPageForce:NO];
+            }
             return;
         }
         self.pageMissingProbeCount = 0;
@@ -7682,12 +8380,14 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     }];
 }
 
-// 系统元数据没有标题时用页面标题兜底（只在当前标题为空时生效）
+// 系统元数据没有标题时用页面标题兜底：当前标题为空，或当前标题本身也是页面兜底时可更新；系统标题不覆盖
 - (void)adoptPageTitle:(NSString *)rawTitle {
-    if (self.titleText.length) return;
+    if (self.titleText.length && !self.titleIsPageFallback) return;
     NSString *title = [rawTitle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!title.length) return;
+    if (self.titleIsPageFallback && LyricsStringsEqual(self.titleText, title)) return;
     self.titleText = title;
+    self.titleIsPageFallback = YES;
     self.artistText = nil;
     Log(@"title fallback from page: %@", title);
     [self lyricsTrackDidChangeIfNeeded];
@@ -7717,8 +8417,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         [self applyPagePartTitle:parts.lastObject];
     }
 
-    // 系统元数据缺标题时用页面标题兜底；只信正在播放的视频
-    if ([parts[1] isEqualToString:@"playing"] && titleEnd > 5) {
+    // 系统元数据缺标题时用页面标题兜底：播放或暂停的视频标题都有效（暂停时同样需要恢复标题）
+    if (titleEnd > 5) {
         NSString *pageTitle = [[parts subarrayWithRange:NSMakeRange(5, titleEnd - 5)]
                                   componentsJoinedByString:@"|"];
         [self adoptPageTitle:pageTitle];
@@ -7787,7 +8487,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     }
     self.lastExternalClockCalibrationAt = now;
     if (fabs(self.externalClockOffset) >= 0.05) {
-        Log(@"lyrics: player clock offset %+.2fs", self.externalClockOffset);
+        // 校准值平滑调整时静默更新界面，避免每 2 秒一次 fflush 写日志
         [self updateLyricsDisplay];
     }
 }
@@ -7814,7 +8514,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     NSString *requestedBundle = bundleID;
 
     NSString *source = [NSString stringWithFormat:
-        @"tell application \"%@\" to return ((player position) as string) & \"|\" & (player state as string)", appName];
+        @"tell application \"%@\"\n  with timeout of 3 seconds\n"
+         "    return ((player position) as string) & \"|\" & (player state as string)\n"
+         "  end timeout\n"
+         "end tell", appName];
     dispatch_async(self.musicClockQueue, ^{
         NSAppleScript *script = [self compiledScriptForSource:source];
         NSDictionary *error = nil;
@@ -7848,12 +8551,15 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
 - (void)handleMusicClockError:(NSDictionary *)error bundleID:(NSString *)bundleID {
     NSInteger code = [error[NSAppleScriptErrorNumber] integerValue];
-    // 未授权/没有脚本通道：记下来，之后不再为这个播放器发 Apple event
-    if (code == -1743 || code == -1744 || code == -1728 || code == -1708) {
+    // 只有明确权限拒绝才暂停对该播放器的校时（且 App 重新激活时恢复）；
+    // -1728 切歌间隙无 player position、-1708 启动/退出瞬态不可处理都只是临时情况
+    if (code == -1743 || code == -1744) {
         [self.musicClockUnavailableApps addObject:bundleID];
-        Log(@"music clock unavailable for %@ (%ld)", bundleID, (long)code);
+        Log(@"music clock permission unavailable for %@ (%ld)", bundleID, (long)code);
         return;
     }
+    // 瞬态错误退避约 12 秒再试，避免每 2 秒刷一条失败日志
+    self.lastMusicClockAt = [NSDate timeIntervalSinceReferenceDate] + 10.0;
     Log(@"music clock query failed for %@ (%ld): %@", bundleID, (long)code,
         error[NSAppleScriptErrorMessage] ?: @"?");
 }
@@ -7867,15 +8573,15 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     self.lastRateScanAt = now;
     self.lastRateScanKey = key;
 
-    NSUInteger generation = self.artworkGeneration;
+    NSUInteger generation = self.pageGeneration;
     [self runBrowserJS:PickerJS(@"") allTabs:YES userInitiated:NO completion:^(NSString *result) {
-        if (generation != self.artworkGeneration) return;
+        if (generation != self.pageGeneration) return;
         if (!result.length || [result isEqualToString:@"none"]) return;
         NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
         double value = [parts.firstObject doubleValue];
         if (value <= 0) return;
-        // 系统元数据缺标题时用页面标题兜底；只信正在播放的视频
-        if (parts.count >= 4 && [parts[1] isEqualToString:@"playing"]) {
+        // 系统元数据缺标题时用页面标题兜底：播放或暂停都有效
+        if (parts.count >= 4) {
             [self adoptPageTitleFromResult:result fieldIndex:3];
         }
         Log(@"rate sync: %@", result);
@@ -7937,8 +8643,10 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     }
 
     NSString *appName = info[@"name"];
-    NSString *source = BrowserTabScript(appName, dialect, self.titleText ?: @"", js);
+    // allowFrontFallback = NO：匹配不到源标签时绝不点前台无关标签里的按钮，直接回退系统媒体命令
+    NSString *source = BrowserTabScript(appName, dialect, self.titleText ?: @"", js, NO);
     dispatch_async(self.focusTabQueue, ^{
+        // 每一次点击都是一次独立意图，排队请求不丢弃（连点两下下一集 = 跳两集）
         NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
         NSDictionary *error = nil;
         NSAppleEventDescriptor *result = [script executeAndReturnError:&error];
@@ -7953,6 +8661,21 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
             }
             BOOL clicked = [value containsString:@"action=clicked"];
             Log(@"switchEpisode %@ (matched tab) -> %@", forward ? @"next" : @"prev", value ?: @"(nil)");
+            // BrowserTabScript 内层 try 会把 JS 权限错误包成 action=error N: msg，解析出来触发对应提示
+            NSRange errRange = [value rangeOfString:@"action=error "];
+            if (errRange.location != NSNotFound) {
+                NSString *detail = [value substringFromIndex:NSMaxRange(errRange)];
+                NSScanner *scanner = [NSScanner scannerWithString:detail];
+                NSInteger errNum = 0;
+                if ([scanner scanInteger:&errNum]) {
+                    NSString *msg = [scanner.string substringFromIndex:MIN(scanner.scanLocation, scanner.string.length)];
+                    NSDictionary *errDict = @{
+                        NSAppleScriptErrorNumber: @(errNum),
+                        NSAppleScriptErrorMessage: msg,
+                    };
+                    [self handleBrowserJSError:errDict bundleID:bundleID userInitiated:YES];
+                }
+            }
             if (!clicked) {
                 SendMediaCommand(forward ? 4 : 5, nil);
             }
@@ -7964,7 +8687,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     Log(@"app became active (minimized=%d presented=%d)", self.userCollapsed, self.presented);
     // 应用被激活说明显示器已经点亮：兜底恢复熄屏时停掉的轮询
     [self resumeAfterDisplayWake];
-    // 熄屏期间视频可能已经被关掉：打开面板前先校验一次僵尸会话
+    // 熄屏期间视频可能已经被关掉：激活时校验一次僵尸会话（PageMediaScanJS 命中媒体即提前返回，不做无谓全扫）
     [self verifyNowPlayingSessionAgainstPageForce:YES];
     self.pausedProbeInterval = 5.0;
     self.pageSyncInterval = 2.0;
@@ -7987,10 +8710,25 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    self.terminating = YES;
+    [self.timer invalidate];
+    self.timer = nil;
+    [self.lyricsTimer invalidate];
+    self.lyricsTimer = nil;
+    [self.barScrubEndTimer invalidate];
+    self.barScrubEndTimer = nil;
+    @try {
+        [self.bar removeObserver:self forKeyPath:@"visible"];
+    } @catch (__unused NSException *exception) {
+        // 单实例早退路径尚未注册 KVO，忽略移除异常
+    }
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     if (self.projectBridgeWatcher) {
         dispatch_source_cancel(self.projectBridgeWatcher);
         self.projectBridgeWatcher = nil;
     }
+    LyricsSessionCancelAllTasks();
     if (self.hasMedia && self.currentMediaKey.length) {
         NSMutableDictionary *saved = [@{
             @"mediaKey": self.currentMediaKey,
@@ -8011,16 +8749,17 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         MRUnregisterNotificationsFn unregisterFn =
             (MRUnregisterNotificationsFn)MediaRemoteSymbol("MRMediaRemoteUnregisterForNowPlayingNotifications");
         if (unregisterFn) unregisterFn();
-        [[NSNotificationCenter defaultCenter] removeObserver:self];
         self.notificationsActive = NO;
     }
+    // terminating 已置 YES：dismissBar 不会再把 Control Strip 图标设回 YES
     [self dismissBar];
     if (self.controlStripItem) {
+        // 先清 presence 再移除 tray item，避免系统留下空槽
+        SetControlStripPresence(kControlStripItem, NO);
         SEL removeSelector = NSSelectorFromString(@"removeSystemTrayItem:");
         if ([NSTouchBarItem respondsToSelector:removeSelector]) {
             ((void (*)(id, SEL, NSTouchBarItem *))objc_msgSend)([NSTouchBarItem class], removeSelector, self.controlStripItem);
         }
-        SetControlStripPresence(kControlStripItem, NO);
         self.controlStripItem = nil;
     }
 }
