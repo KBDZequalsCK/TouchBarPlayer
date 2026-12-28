@@ -263,8 +263,15 @@ static void SizeButton(NSButton *button, CGFloat width) {
 
 // 在页面中挑选最可能是"正在播放"的 video（含同源 iframe）的 JS 片段
 static NSString *PickerScannerJS(void) {
+    // 视口可见性权重最高：抖音 feed 上下预加载的 video 尺寸可能与主 video 相同但在视口外，
+    // 不能让视口外正在播放/预加载的 video 压过用户当前正在看的主 video
     return @"function pick(){var best=null,bs=-1,seen=[];"
-            "function consider(v){var s=(v.paused?0:100)+(v.readyState>2?20:0)+Math.min(v.clientWidth*v.clientHeight/10000,50);if(s>bs){bs=s;best=v;}}"
+            "function consider(v){try{var r=v.getBoundingClientRect();var w=r.width||v.clientWidth||0,h=r.height||v.clientHeight||0;if(w<=0||h<=0)return;"
+            "var win=(v.ownerDocument&&v.ownerDocument.defaultView)||window;var ww=win.innerWidth||1,wh=win.innerHeight||1;"
+            "var ix=Math.max(0,Math.min(r.right,ww)-Math.max(r.left,0)),iy=Math.max(0,Math.min(r.bottom,wh)-Math.max(r.top,0));"
+            "var vis=(w*h>0)?(ix*iy)/(w*h):0;"
+            "var s=vis*200+(!v.paused&&!v.ended?100:0)+(v.readyState>2?20:0)+Math.min(w*h/10000,20);"
+            "if(s>bs){bs=s;best=v;}}catch(e){}}"
             "function scan(d,depth){if(!d||depth>6)return;"
             "for(var k=0;k<seen.length;k++){if(seen[k]===d)return;}"
             "seen.push(d);"
@@ -592,29 +599,134 @@ static NSString *ArtworkJS(void) {
 // "倍速|playing/paused|站点|currentTime|Date.now()|页面标题|当前分集标题"。
 // currentTime 和浏览器时间戳成对返回，主线程可以按真实流逝时间把位置补到“现在”
 static NSString *PageStateJS(void) {
+    // 字段：rate|playing|host|currentTime|duration|epochMs|pageTitle|partTitle（duration 用于核对系统快照绑定的 video）
     return [NSString stringWithFormat:
         @"(function(){%@%@%@var v=pick();if(!v)return 'none';"
          "return String(v.playbackRate)+'|'+(v.paused?'paused':'playing')+'|'+location.host+'|'"
-         "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(Date.now())+'|'+pageTitle()+'|'+partTitle();})()",
+         "+String(isFinite(v.currentTime)?v.currentTime:0)+'|'+String(isFinite(v.duration)?v.duration:0)+'|'"
+         "+String(Date.now())+'|'+pageTitle()+'|'+partTitle();})()",
         PickerScannerJS(), PageTitleJS(), PagePartTitleJS()];
 }
 
-// 判断标签页是否还有媒体：有来源的 video 或存在的 audio 元素都算（暂停的音乐会话同样有效），
-// 同源 iframe 递归查找，跨域播放器白名单也算。返回 "media" 或 "none"。
-static NSString *PageMediaScanJS(void) {
-    return @"(function(){"
-        "function mediaIn(doc,depth){"
-        "if(!doc||depth>4)return false;"
-        "try{if(doc.querySelector('video'))return true;"
-        "if(doc.querySelector('audio'))return true;}catch(e){}"
-        "try{var fs=doc.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
-        "try{if(fs[j].contentDocument&&mediaIn(fs[j].contentDocument,depth+1))return true;}catch(e){}}}catch(e){}"
-        "return false;}"
-        "try{if(mediaIn(document,0))return 'media';"
-        "var fs=document.querySelectorAll('iframe');for(var j=0;j<fs.length;j++){"
-        "try{var src=(fs[j].src||'').toLowerCase();"
-        "if(/youtube(-nocookie)?\\.com\\/embed|player\\.vimeo\\.com|player\\.bilibili\\.com|player\\.twitch\\.tv|open\\.spotify\\.com\\/embed|w\\.soundcloud\\.com\\/player|v\\.qq\\.com|player\\.youku\\.com|music\\.163\\.com|y\\.qq\\.com|kuwo\\.cn|kugou\\.com/.test(src))return 'media';}catch(e){}}}catch(e){}"
-        "return 'none';})()";
+// 只在“属于当前 Now Playing 会话”的标签页里执行只读探测 JS，绝不激活窗口/切换标签。
+// 归属顺序：1) 标签标题匹配；2) 系统原始时长匹配的 video（或唯一在播标签）；都没有则返回 "tab_closed"
+static NSString *SessionTabScript(NSString *appName, BrowserJSDialect dialect,
+                                  NSString *title, double targetDuration, NSString *actionJS) {
+    NSString *safeTitle = [[[[title ?: @"" stringByReplacingOccurrencesOfString:@"\r" withString:@" "]
+        stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+        stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+        stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+
+    NSString *durJS = [NSString stringWithFormat:
+        @"(function(){var td=%.4f,m=false,u=false,p=false,any=false;"
+         "var vs=document.querySelectorAll('video');"
+         "for(var i=0;i<vs.length;i++){any=true;var d=vs[i].duration;"
+         "if(td>0&&isFinite(d)&&Math.abs(d-td)<2.0)m=true;if(!isFinite(d))u=true;"
+         "if(!vs[i].paused&&!vs[i].ended)p=true;}"
+         "var au=document.querySelectorAll('audio');"
+         "for(var j=0;j<au.length;j++){any=true;if(!au[j].paused)p=true;}"
+         "if(m&&p)return 'M2P';if(m)return 'M2';if(u)return 'U';if(p)return 'P';if(any)return 'M';return 'N';})()",
+        targetDuration];
+    NSString *safeDur = [[[durJS stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+        stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""] copy];
+    NSString *safeAction = [[[[actionJS ?: @"" stringByReplacingOccurrencesOfString:@"\r" withString:@" "]
+        stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+        stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+        stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+
+    NSString *titleExpr = dialect == BrowserJSDialectSafari ? @"name of tab idx of w" : @"title of tab idx of w";
+    NSString *durCall = dialect == BrowserJSDialectSafari
+        ? @"do JavaScript durJS in tab idx of window id wid"
+        : @"execute tab idx of window id wid javascript durJS";
+    NSString *actionCall = dialect == BrowserJSDialectSafari
+        ? @"do JavaScript actionJS in tab targetTab of window id targetWid"
+        : @"execute tab targetTab of window id targetWid javascript actionJS";
+
+    return [NSString stringWithFormat:
+        @"set targetTitle to \"%@\"\n"
+         "set durJS to \"%@\"\n"
+         "set actionJS to \"%@\"\n"
+         "tell application \"%@\"\n"
+         "  with timeout of 12 seconds\n"
+         "    set bestScore to 0\n"
+         "    set targetWid to 0\n"
+         "    set targetTab to 0\n"
+         "    repeat with w in windows\n"
+         "      set wid to id of w\n"
+         "      try\n"
+         "        repeat with idx from 1 to (count of tabs of w)\n"
+         "          set tt to \"\"\n"
+         "          try\n"
+         "            set tt to (%@)\n"
+         "          end try\n"
+         "          set sc to 0\n"
+         "          if targetTitle is not \"\" then\n"
+         "            if tt is targetTitle then\n"
+         "              set sc to 1000\n"
+         "            else if tt contains targetTitle then\n"
+         "              set sc to 500 + (length of targetTitle)\n"
+         "            else if tt is not \"\" and (length of tt) >= 4 and targetTitle contains tt then\n"
+         "              set sc to 100 + (length of tt)\n"
+         "            end if\n"
+         "          end if\n"
+         "          if sc > bestScore then\n"
+         "            set bestScore to sc\n"
+         "            set targetWid to wid\n"
+         "            set targetTab to idx\n"
+         "          end if\n"
+         "        end repeat\n"
+         "      end try\n"
+         "    end repeat\n"
+         "    if targetTab is 0 then\n"
+         "      set candScore to 0\n"
+         "      repeat with w in windows\n"
+         "        set wid to id of w\n"
+         "        try\n"
+         "          repeat with idx from 1 to (count of tabs of w)\n"
+         "            set tabURL to \"\"\n"
+         "            try\n"
+         "              set tabURL to (URL of tab idx of w)\n"
+         "            end try\n"
+         "            if tabURL starts with \"http\" then\n"
+         "              set r to \"N\"\n"
+         "              try\n"
+         "                with timeout of 1 second\n"
+         "                  set r to (%@)\n"
+         "                end timeout\n"
+         "              end try\n"
+         "              set sc2 to 0\n"
+         "              if r is \"M2P\" then\n"
+         "                set sc2 to 300\n"
+         "              else if r is \"M2\" then\n"
+         "                set sc2 to 250\n"
+         "              else if r is \"U\" then\n"
+         "                set sc2 to 150\n"
+         "              else if r is \"P\" then\n"
+         "                set sc2 to 120\n"
+         "              end if\n"
+         "              if sc2 > candScore then\n"
+         "                set candScore to sc2\n"
+         "                set targetWid to wid\n"
+         "                set targetTab to idx\n"
+         "              end if\n"
+         "              if candScore >= 300 then exit repeat\n"
+         "            end if\n"
+         "          end repeat\n"
+         "        end try\n"
+         "        if candScore >= 300 then exit repeat\n"
+         "      end repeat\n"
+         "    end if\n"
+         "    if targetTab is 0 then return \"tab_closed\"\n"
+         "    try\n"
+         "      with timeout of 4 seconds\n"
+         "        return (%@)\n"
+         "      end timeout\n"
+         "    on error\n"
+         "      return \"probe_error\"\n"
+         "    end try\n"
+         "  end timeout\n"
+         "end tell",
+        safeTitle, safeDur, safeAction, appName, titleExpr, durCall, actionCall];
 }
 
 // 站点自带选择器 + aria-label/文本兜底的“下一集/上一集”
@@ -2911,6 +3023,26 @@ static void LyricsDrawContextLine(NSString *text, NSRect rect) {
 // 页面倍速反读的当前间隔：连续没变化时逐次退避，用户操作后回到 2 秒
 @property (nonatomic, assign) NSTimeInterval pageSyncInterval;
 @property (nonatomic, assign) BOOL pagePlaying;
+// 页面播放状态的确认时间：系统恒报暂停/零速率（如抖音）时按页面状态保持稳定
+@property (nonatomic, assign) NSTimeInterval pagePlayingUpdatedAt;
+// 页面首次报暂停后的待确认时间戳：切集/换源瞬间的短暂 paused 不立即翻转按钮
+@property (nonatomic, assign) NSTimeInterval pendingPagePauseAt;
+// 系统连续报暂停的起始时间：区分“刚发生的暂停”与“持续误报的暂停”
+@property (nonatomic, assign) NSTimeInterval systemPausedSince;
+// 最近一次切集/换媒体时间：自动连播过渡期避免按钮闪跳
+@property (nonatomic, assign) NSTimeInterval lastTrackSwitchAt;
+@property (nonatomic, assign) NSTimeInterval lastClockResetAt;
+@property (nonatomic, assign) double lastRawMRElapsed;
+// 页面当前主 video 的观测缓存：用于识别系统 Now Playing 快照是否绑到了别的 <video>
+@property (nonatomic, assign) double pageMainTime;
+@property (nonatomic, assign) NSTimeInterval pageMainTimeAt;
+@property (nonatomic, assign) double pageMainDuration;
+@property (nonatomic, assign) BOOL pageMainPlaying;
+@property (nonatomic, assign) double lastRawMRDuration;
+@property (nonatomic, assign) BOOL currentMediaBridgeActive;
+@property (nonatomic, assign) BOOL lastLoggedClockOverride;
+@property (nonatomic, assign) NSInteger sessionTabClosedCount;
+@property (nonatomic, assign) BOOL closedSessionProvenGone;
 @property (nonatomic, copy) NSString *activeBrowserBundleID;
 @property (nonatomic, strong) dispatch_queue_t browserJSQueue;
 // 封面跳转独立排队：不和倍速同步等后台脚本抢队列
@@ -4758,7 +4890,7 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         if (sourceBundleChanged && browser.length && self.hasMedia &&
             [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
             self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
-            [self syncPageStateFromCurrentTab:NO];
+            [self syncPageStateFromCurrentTab:YES];
         }
         return;
     }
@@ -4938,13 +5070,12 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
                      revision:(NSUInteger)revision {
     if (generation != self.infoQueryGeneration) return;
     self.infoQueryInFlight = NO;
-    // 配对期间收到新通知：这份半旧快照不用，但立即补一次新查询（并发查询仍只有 1 个），
-    // 防止旧代码既作废 generation 又置 infoQueryInFlight=NO 造成高频通知下持续饥饿
-    if (revision != self.nowPlayingRevision) {
-        if (!self.screenAsleep && !self.terminating) [self requestNowPlayingInfo];
-        return;
-    }
+    // 系统媒体信息查到即用：即使配对期间又有新通知，也先把这份快照应用上屏，再立即补查更新的，
+    // 不因 revision 变化整份丢弃，避免高频通知下进度/状态迟迟不刷新
     [self applyNowPlaying:dict systemPlaying:systemPlaying];
+    if (revision != self.nowPlayingRevision && !self.screenAsleep && !self.terminating) {
+        [self requestNowPlayingInfo];
+    }
 }
 
 - (void)setupNowPlayingNotifications {
@@ -4977,6 +5108,11 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.terminating) return;
         self.nowPlayingRevision += 1;
+        if (self.closedSessionProvenGone && !self.pageStateSyncInFlight) {
+            // 关标签后系统又推残留快照：用页面探测确认是否真开了新标签；未恢复前保持空闲
+            self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
+            [self syncPageStateFromCurrentTab:YES];
+        }
         // 只递增 revision 让在途结果作废后自动补查，不在这里强行重置 infoQueryInFlight 导致并发堆积
         if (sourceMayHaveChanged) {
             self.sourceQueryRequested = YES;
@@ -4994,6 +5130,13 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         }
         // 媒体状态变化后立即恢复暂停探测频率
         self.pausedProbeInterval = 5.0;
+        // 关标签等系统会话变化（含残留快照不清理的情况）：按 3 秒节流做一次会话归属探测，及时清掉残留
+        NSTimeInterval nowTs = [NSDate timeIntervalSinceReferenceDate];
+        if (!self.closedSessionProvenGone && self.hasMedia && [self browserMediaSource] &&
+            nowTs - self.lastPageSyncAt >= 3.0) {
+            self.lastPageSyncAt = nowTs;
+            [self syncPageStateFromCurrentTab:YES];
+        }
         if (self.notificationPollPending) return;
         self.notificationPollPending = YES;
         NSTimeInterval since = [NSDate timeIntervalSinceReferenceDate] - self.lastPollAt;
@@ -5096,6 +5239,97 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     self.lyricsTimer = timer;
 }
 
+// 清空当前显示的媒体状态到空闲外观（保留 hasMedia/missCount 等由调用方控制）
+- (void)clearDisplayedMediaState {
+    self.rate = 0;
+    if (self.speedButton) self.speedButton.title = @"1x";
+    self.titleText = nil;
+    self.artistText = nil;
+    self.artworkImage = nil;
+    self.artworkFingerprint = 0;
+    self.artworkIdentifier = nil;
+    self.lastContentItemIdentifier = nil;
+    self.lastUniqueIdentifier = nil;
+    self.titleIsPageFallback = NO;
+    self.fetchedArtworkTitle = nil;
+    self.lastArtworkAttemptAt = 0;
+    self.artworkGeneration += 1;
+    self.pagePlaying = NO;
+    self.pagePlayingUpdatedAt = 0;
+    self.pendingPagePauseAt = 0;
+    self.pageMainTimeAt = 0;
+    self.pageMainDuration = 0;
+    self.lastClockResetAt = 0;
+    self.hasPendingBackwardPosition = NO;
+    self.duration = 0;
+    self.position = 0;
+    self.positionAnchorAt = [NSDate timeIntervalSinceReferenceDate];
+    self.externalClockOffset = 0;
+    self.lastExternalClockCalibrationAt = 0;
+    [self clearLyricsStateRePresenting:NO];
+    self.playing = NO;
+    self.lastPlaying = NO;
+    [self updatePlayButtonState];
+    [self refreshControlAvailability];
+    [self updateBarProgress];
+    [self updateStatusItemAppearance];
+    if (self.popover.isShown) {
+        [self updatePopover];
+    }
+}
+
+// 判断是否需要用页面当前主 video 的时钟纠正系统快照：
+// 平时系统绑定正确时返回 NO（完全直读系统）；抖音切集后系统绑到别的 <video> 或快照冻结时返回 YES
+- (BOOL)shouldUsePageMainClockAt:(NSTimeInterval)now {
+    if (self.currentMediaBridgeActive || !self.hasMedia || ![self browserMediaSource]) return NO;
+    if (!(self.pageMainTimeAt > 0 && (now - self.pageMainTimeAt) < 5.0)) return NO;
+    if (self.pageMainDuration > 0 && self.lastRawMRDuration > 0 &&
+        fabs(self.pageMainDuration - self.lastRawMRDuration) >= 1.5) {
+        return YES;
+    }
+    double pageNow = self.pageMainTime +
+        (self.pageMainPlaying ? (now - self.pageMainTimeAt) * (self.rate > 0 ? self.rate : 1.0) : 0);
+    return fabs(self.lastRawMRElapsed - pageNow) > 4.0;
+}
+
+// 页面探测回来发现系统仍绑错时立即按页面主 video 纠正显示，不等下一次轮询
+- (void)applyPageMainClockNow {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (![self shouldUsePageMainClockAt:now]) return;
+    if (self.lastSeekAt > 0 && now - self.lastSeekAt < 1.0) return;
+    if (self.lastPlayToggleAt > 0 && now - self.lastPlayToggleAt < 1.5 && !self.pageMainPlaying) return;
+    self.position = self.pageMainTime +
+        (self.pageMainPlaying ? (now - self.pageMainTimeAt) * (self.rate > 0 ? self.rate : 1.0) : 0);
+    self.positionAnchorAt = now;
+    if (self.pageMainDuration > 0) self.duration = self.pageMainDuration;
+    [self updateBarProgress];
+    if (self.popover.isShown) [self updatePopoverProgress];
+}
+
+// 切集/换媒体时只清掉上一集的 seek 保护残留与时间戳基准，不本地造位置：进度立即跟随系统快照
+- (void)resetClockForTrackSwitchAt:(NSTimeInterval)now {
+    if (self.lastClockResetAt > 0 && now - self.lastClockResetAt < 2.0) return;
+    self.lastClockResetAt = now;
+    self.lastTrackSwitchAt = now;
+    self.lastSeekAt = 0;
+    self.seekRequestedAt = nil;
+    self.seekTarget = 0;
+    self.awaitingSeekClockCatchup = NO;
+    self.seekClockCatchupSamples = 0;
+    self.hasPendingBackwardPosition = NO;
+    self.lastNowPlayingTimestamp = nil;
+    self.hasLastReportedElapsed = NO;
+    self.externalClockOffset = 0;
+    self.lastExternalClockCalibrationAt = 0;
+    // 切集时取消尚未完成的旧进度条拖动，避免松手把旧目标 seek 到新媒体
+    if (self.barScrubbing) {
+        [self.barScrubEndTimer invalidate];
+        self.barScrubEndTimer = nil;
+        self.barScrubbing = NO;
+        [self.lyricsBarView endScrubbing];
+    }
+}
+
 - (void)applyNowPlaying:(NSDictionary *)dict systemPlaying:(NSNumber *)systemPlaying {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     double duration = [dict[@"kMRMediaRemoteNowPlayingInfoDuration"] doubleValue];
@@ -5108,6 +5342,7 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     if (!isfinite(elapsed) || elapsed < 0) elapsed = 0;
     if (!isfinite(rate)) rate = 0;
     double mrElapsed = elapsed;
+    double mrDuration = duration;
     double mrRate = rate;
     NSDate *mrTimestamp = timestamp;
     NSDictionary *projectBridge = [self matchingProjectBridgeStateForTitle:title
@@ -5144,8 +5379,14 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     BOOL systemPaused = projectBridgeActive
         ? !projectBridgePlaying
         : (systemPlaying != nil && ![systemPlaying boolValue]);
+    if (systemPaused) {
+        if (self.systemPausedSince <= 0) self.systemPausedSince = now;
+    } else {
+        self.systemPausedSince = 0;
+    }
+    // 时间戳倒退拦截仅用于桥接时钟；直接读系统的媒体源始终接受最新快照
     BOOL outOfOrderTimestamp =
-        !systemPaused && self.playing && timestamp && self.lastNowPlayingTimestamp &&
+        projectBridgeActive && !systemPaused && self.playing && timestamp && self.lastNowPlayingTimestamp &&
         [timestamp timeIntervalSinceDate:self.lastNowPlayingTimestamp] < -0.05;
     BOOL timestampAdvanced = timestamp &&
         (!self.lastNowPlayingTimestamp ||
@@ -5169,7 +5410,10 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     BOOL overrun = NO;
     // 越界判定只用 MediaRemote 原始快照时钟（mrElapsed/mrTimestamp/mrRate），不用桥接外推值，
     // 避免桥接时钟误差把 MR 的 sessionKey 误标成 staleSessionKey 清掉真会话
-    if (!staleSession && !systemPaused && duration > 0 && mrRate > 0.001 && mrTimestamp) {
+    // 浏览器源不用越界外推清空会话（多 video 下 elapsed 与 duration 可能短暂错配）；
+    // 浏览器僵尸会话由 verifyNowPlayingSessionAgainstPageForce 按实际标签页校验
+    if (!staleSession && !systemPaused && duration > 0 && mrRate > 0.001 && mrTimestamp &&
+        ![self browserMediaSource]) {
         // 推算位置早已越过片尾：真实播放不可能停在片尾之外，连续两次确认就认定会话已结束。
         // 刚 seek 过的结果不可信，跳过这一轮判断；暂停时快照时间戳本来就不动，不能按越界处理
         BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
@@ -5195,7 +5439,7 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     // snapshot as stale would replace a real mid-track elapsed value with 0.
     BOOL hadEstablishedPlaybackClock = self.hasMedia && self.playing && self.positionAnchorAt > 0;
     BOOL seekTransitionNow = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.5;
-    if (!staleClock && hadEstablishedPlaybackClock && systemPaused && !seekTransitionNow &&
+    if (projectBridgeActive && !staleClock && hadEstablishedPlaybackClock && systemPaused && !seekTransitionNow &&
         rate > 0.001 && sessionKey.length > 0) {
         staleClock = YES;
         self.staleClockSessionKey = sessionKey;
@@ -5214,6 +5458,11 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     BOOL mediaSourceProcessRunning = [self currentMediaSourceIsRunning];
     BOOL sourceRunning = projectBridgeActive || mediaSourceProcessRunning;
     BOOL hasMedia = (duration > 0 || title.length > 0) && !staleSession && sourceRunning;
+    if (self.closedSessionProvenGone && !projectBridgeActive) {
+        // 已确认会话对应的页面标签不存在：不把 MediaRemote 残留快照重新捡回，直到页面探测重新找到媒体
+        hasMedia = NO;
+        staleSession = YES;
+    }
     BOOL wasHasMedia = self.hasMedia;
     BOOL browserAllows = ![self browserOnly] || [self browserIsFrontmost];
 
@@ -5248,33 +5497,7 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         self.pageGeneration += 1;
         // 来源进程仍在时连续三次确认才清空；僵尸会话或来源已退出立即清理。
         if (wasHasMedia || self.titleText.length || self.playing) {
-            self.rate = 0;
-            if (self.speedButton) self.speedButton.title = @"1x";
-            self.titleText = nil;
-            self.artistText = nil;
-            self.artworkImage = nil;
-            self.artworkFingerprint = 0;
-            self.artworkIdentifier = nil;
-            self.lastContentItemIdentifier = nil;
-            self.lastUniqueIdentifier = nil;
-            self.titleIsPageFallback = NO;
-            self.fetchedArtworkTitle = nil;
-            self.lastArtworkAttemptAt = 0;
-            self.artworkGeneration += 1;
-            self.pagePlaying = NO;
-            self.hasPendingBackwardPosition = NO;
-            self.duration = 0;
-            self.position = 0;
-            self.externalClockOffset = 0;
-            self.lastExternalClockCalibrationAt = 0;
-            [self clearLyricsStateRePresenting:NO];
-            self.playing = NO;
-            self.lastPlaying = NO;
-            [self updatePlayButtonState];
-            [self refreshControlAvailability];
-            if (self.popover.isShown) {
-                [self updatePopover];
-            }
+            [self clearDisplayedMediaState];
         }
         // 控制条不撤下，改为空闲外观（按钮置灰、歌词位提示 No media playing），
         // 用户用关闭箱最小化过则只保留右侧图标
@@ -5312,71 +5535,79 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         Log(@"bar presented");
     }
 
-    // 时间轴推算用的倍速：浏览器源以页面实际倍速为准（系统可能滞后，部分站点恒报 0），
-    // 暂停时不要用页面残留的倍速外推
+    // 进度与时长：非桥接源直接读系统媒体快照，不做本地插值替代或长窗口保持；桥接源走桥接专用保护
+    BOOL browserSource = [self browserMediaSource];
+    BOOL rawElapsedDropped = self.lastRawMRElapsed > 5.0 && mrElapsed < self.lastRawMRElapsed - 5.0;
+    self.lastRawMRElapsed = mrElapsed;
+    if (browserSource && rawElapsedDropped) {
+        [self resetClockForTrackSwitchAt:now];
+    }
+    self.currentMediaBridgeActive = projectBridgeActive;
+    self.lastRawMRDuration = mrDuration;
+    BOOL usePageMainClock = !projectBridgeActive && [self shouldUsePageMainClockAt:now];
+    if (usePageMainClock && self.pageMainDuration > 0) {
+        duration = self.pageMainDuration;
+    }
+    if (!projectBridgeActive && usePageMainClock != self.lastLoggedClockOverride) {
+        self.lastLoggedClockOverride = usePageMainClock;
+        Log(@"progress clock source: %@ (mrElapsed=%.2f mrDur=%.1f pageTime=%.2f pageDur=%.1f)",
+            usePageMainClock ? @"page-main-video (system bound to another element)" : @"system-media",
+            mrElapsed, mrDuration, self.pageMainTime, self.pageMainDuration);
+    }
     double clockRate = rate;
     if (systemPaused) {
-        // 暂停后快照时间戳是冻结的，用旧倍速外推会让进度和歌词持续往前跑
         clockRate = 0;
-    } else if ([self browserMediaSource] && self.rate > 0 && (self.playing || self.pagePlaying)) {
+    } else if (browserSource && self.rate > 0 && (self.playing || self.pagePlaying)) {
         clockRate = self.rate;
     }
-    BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
-    if (self.awaitingSeekClockCatchup && self.lastSeekAt > 0 &&
-        now - self.lastSeekAt > 8.0) {
-        // Don't let one unresponsive/quantized source keep the seek guard
-        // active forever. The regular backward-snapshot guard remains in force.
-        self.awaitingSeekClockCatchup = NO;
-        self.seekClockCatchupSamples = 0;
-        Log(@"seek clock catch-up guard expired");
+    double reportedPosition = elapsed;
+    if (clockRate > 0 && timestamp) {
+        reportedPosition += -[timestamp timeIntervalSinceNow] * clockRate;
     }
+    BOOL justSought = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 1.0;
     double position;
-    if (locallyPaused) {
-        // The Touch Bar action already froze our local interpolated position.
-        // A slightly later MediaRemote pause snapshot can contain a newer
-        // elapsed sample; do not advance the lyric after the user paused.
+    if (!projectBridgeActive) {
+        // 平时直读系统快照；仅当校验出系统快照绑到了别的 <video>（或冻结偏离）时用当前主 video 真实时钟
+        if (locallyPaused) {
+            position = self.position;
+        } else if (justSought) {
+            position = self.seekTarget + (clockRate > 0 ? (now - self.lastSeekAt) * clockRate : 0);
+        } else if (usePageMainClock) {
+            position = self.pageMainTime +
+                (self.pageMainPlaying ? (now - self.pageMainTimeAt) * (self.rate > 0 ? self.rate : 1.0) : 0);
+        } else {
+            position = reportedPosition;
+        }
+        self.awaitingSeekClockCatchup = NO;
+        self.hasPendingBackwardPosition = NO;
+    } else if (locallyPaused) {
         position = self.position;
     } else if (justSought) {
-        // 刚 seek 过：系统可能还回传旧 elapsed，先用本地目标位置平滑推进
         position = self.seekTarget + (clockRate > 0 ? (now - self.lastSeekAt) * clockRate : 0);
     } else if (staleClock) {
-        // 快照时间戳停在旧位置：暂停时冻结在暂停那一刻，恢复播放后从当前位置继续推进，
-        // 否则暂停期间会被旧倍速继续外推，恢复播放又会把暂停时长一次性算进进度。
-        // 刚暂停那一轮 self.playing 仍为 YES，用插值后的当前位置而非上一轮旧 self.position，避免进度回跳。
         double advance = 0;
         if (!systemPaused && clockRate > 0 && self.positionAnchorAt > 0) {
             advance = (now - self.positionAnchorAt) * clockRate;
         }
         position = (systemPaused && self.playing) ? [self interpolatedPosition] : (self.position + advance);
-    } else {
-        double reportedPosition = elapsed;
-        if (clockRate > 0 && timestamp) {
-            reportedPosition += -[timestamp timeIntervalSinceNow] * clockRate;
-        }
-        // A seek changes the local target immediately, while MediaRemote can
-        // publish the old elapsed/timestamp snapshot for several polls. If it
-        // is still materially behind or ahead of our target, keep the local
-        // interpolated clock instead of making lyrics jump back. Release this
-        // guard as soon as the system report catches up within tolerance.
-        if (outOfOrderTimestamp) {
-            position = [self interpolatedPosition];
-            Log(@"ignored out-of-order Now Playing timestamp");
-        } else if (self.awaitingSeekClockCatchup && !staleClock && duration > 0) {
-            double expected = [self interpolatedPosition];
-            double delta = fabs(reportedPosition - expected);
-            BOOL closeEnough = delta < 0.12;
-            if (!closeEnough || self.seekClockCatchupSamples < 2) {
-                position = expected;
-                justSought = YES;
-                if (closeEnough) self.seekClockCatchupSamples += 1;
-            } else {
-                self.awaitingSeekClockCatchup = NO;
-                self.seekClockCatchupSamples = 0;
-                position = reportedPosition;
-            }
+    } else if (outOfOrderTimestamp) {
+        position = [self interpolatedPosition];
+        Log(@"ignored out-of-order Now Playing timestamp");
+    } else if (self.awaitingSeekClockCatchup && !staleClock && duration > 0) {
+        double expected = [self interpolatedPosition];
+        double delta = fabs(reportedPosition - expected);
+        BOOL closeEnough = delta < 0.12;
+        if (!closeEnough || self.seekClockCatchupSamples < 2) {
+            position = expected;
+            justSought = YES;
+            if (closeEnough) self.seekClockCatchupSamples += 1;
         } else {
+            self.awaitingSeekClockCatchup = NO;
+            self.seekClockCatchupSamples = 0;
             position = reportedPosition;
         }
+    } else {
+        position = reportedPosition;
     }
     if (duration > 0 && position > duration) position = duration;
     if (position < 0) position = 0;
@@ -5427,7 +5658,8 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     }
     // 系统每次轮询的 elapsed 可能因上报延迟来回抖几十毫秒；
     // 倍速和时长都没变时，误差在容差内就沿用本地插值位置，避免歌词高亮来回跳。
-    BOOL sameClock = !justSought && self.playing && self.positionAnchorAt > 0 &&
+    // 本地插值容差与回退确认只用于桥接时钟；直读系统媒体的源 position 不被 estimated 覆盖
+    BOOL sameClock = projectBridgeActive && !justSought && self.playing && self.positionAnchorAt > 0 &&
                      rate > 0 && fabs(rate - self.mediaPlaybackRate) < 1e-6 &&
                      fabs(duration - self.duration) < 1e-6;
     BOOL clockJumped = NO;
@@ -5503,6 +5735,10 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     }
     double previousPosition = self.position;
     double previousDuration = self.duration;
+    if (wasHasMedia && previousDuration > 0 && duration > 0 &&
+        fabs(duration - previousDuration) > 0.5) {
+        self.lastTrackSwitchAt = now;
+    }
     // 多 P 合集自动切下一集：时长会变，旧歌词已经属于上一首
     BOOL partSwitch = wasHasMedia && hasMedia && self.pagePartTitle.length > 0 &&
                       previousDuration > 0 && duration > 0 &&
@@ -5534,7 +5770,7 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         self.lastPageSyncAt = 0;
         self.pageSyncInterval = 2.0;
         if (self.presented && [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
-            [self syncPageStateFromCurrentTab:(rate == 0)];
+            [self syncPageStateFromCurrentTab:YES];
         }
     }
     // 浏览器刚暂停时系统速率会从 >0 掉到 0；
@@ -5551,16 +5787,26 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     BOOL justToggled = self.lastPlayToggleAt > 0 && (now - self.lastPlayToggleAt) < 1.5;
     // playing 同步只让位于短 seek 窗口，不能复用 catch-up 里改写的 justSought（否则冻结最长 8s）
     BOOL justSeekTransition = self.lastSeekAt > 0 && (now - self.lastSeekAt) < 0.8;
+    BOOL trackTransition = self.lastTrackSwitchAt > 0 && (now - self.lastTrackSwitchAt) < 4.0;
+    // 页面在系统报暂停之后仍确认在播（或切集过渡期内刚确认在播）时以页面为准：
+    // 抖音等站点播放中系统恒报 rate=0 / isPlaying=NO，不能用 systemPaused 把按钮打回暂停
+    BOOL pageConfirmsPlaying =
+        browserSource && self.pagePlaying && self.pagePlayingUpdatedAt > 0 &&
+        (now - self.pagePlayingUpdatedAt) < 8.0 &&
+        (trackTransition || self.systemPausedSince <= 0 ||
+         self.pagePlayingUpdatedAt >= self.systemPausedSince);
     if (!justToggled && !justSeekTransition) {
-        if (systemPaused) {
-            // 系统已经报暂停：快照里的倍速再是旧值也不能显示播放中
+        if (pageConfirmsPlaying) {
+            self.playing = YES;
+        } else if (systemPaused) {
+            // 系统报暂停且页面未确认在播：立即信系统，保留正常站点暂停的即时响应
             self.playing = NO;
         } else if (rate > 0) {
             self.playing = YES;
         } else if (rateDropped) {
             // 刚掉到 0：先信系统的暂停状态，页面状态随后再兜底
             self.playing = NO;
-        } else if ([self browserMediaSource]) {
+        } else if (browserSource) {
             // 部分网站（如抖音自动播放）系统会一直报 0，先用页面状态兜底
             self.playing = self.pagePlaying;
         } else {
@@ -5585,17 +5831,35 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     // 播放中定时反读页面倍速，让触控栏显示跟页面同步；
     // rate == 0 的站点同一份页面状态也用来修正播放/暂停。
     // 只在目标浏览器真的在前台时执行，避免查询无关的后台页面
-    if (self.presented && [self pageSyncEnabled] && [self pageControlIsFrontmost] && (self.playing || rate == 0)) {
+    BOOL switchPageBoost = self.lastTrackSwitchAt > 0 && (now - self.lastTrackSwitchAt) < 6.0;
+    if (self.presented && [self pageSyncEnabled] && [self pageControlIsFrontmost] && browserSource) {
         NSTimeInterval interval;
-        if (rate == 0) {
-            // 抖音类站点系统恒报 0：播放中用 3 秒确认状态，暂停后逐次退避到 30 秒
+        if (switchPageBoost) {
+            // 切集后 6 秒内每 0.7 秒读一次当前主 video：尽快识别系统是否绑错 video 并校准进度/时长
+            interval = 0.7;
+        } else if (rate == 0) {
             interval = self.playing ? 3.0 : self.pausedProbeInterval;
         } else {
             interval = self.pageSyncInterval;
         }
-        if (systemRateChanged || now - self.lastPageSyncAt > interval) {
+        BOOL stateMismatch = self.pagePlayingUpdatedAt > 0 &&
+            (now - self.pagePlayingUpdatedAt) < 8.0 &&
+            ((systemPaused && self.pagePlaying) ||
+             (!systemPaused && rate > 0 && !self.pagePlaying));
+        BOOL mismatchDue = stateMismatch && now - self.lastPageSyncAt >= 2.0;
+        if ((switchPageBoost && now - self.lastPageSyncAt >= 0.7) ||
+            systemRateChanged || mismatchDue || now - self.lastPageSyncAt > interval) {
             self.lastPageSyncAt = now;
-            [self syncPageStateFromCurrentTab:(rate == 0)];
+            [self syncPageStateFromCurrentTab:YES];
+        }
+    } else if (self.presented && [self pageSyncEnabled] && browserSource &&
+               (self.hasMedia || self.closedSessionProvenGone) &&
+               (rate == 0 || systemPaused || switchPageBoost || self.closedSessionProvenGone)) {
+        // 浏览器在后台：平时低频只读播放状态，切集后 6 秒内加密到 0.7s 以便纠正系统错绑快照
+        NSTimeInterval backgroundInterval = switchPageBoost ? 0.7 : (self.playing ? 4.0 : 12.0);
+        if (now - self.lastPageSyncAt >= backgroundInterval) {
+            self.lastPageSyncAt = now;
+            [self syncPageStateFromCurrentTab:YES];
         }
     }
 
@@ -5641,6 +5905,8 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
         if (self.speedButton && !self.barScrubbing) self.speedButton.title = @"1x";
         self.pausedProbeInterval = 5.0;
         self.pageSyncInterval = 2.0;
+        self.lastTrackSwitchAt = now;
+        if (browserSource) [self resetClockForTrackSwitchAt:now];
         self.popoverArtwork.image = nil;
         // 新视频的页面时钟还没重新校准，先清掉旧偏差
         self.externalClockOffset = 0;
@@ -5672,9 +5938,17 @@ static BOOL ProjectBridgeStateValid(NSDictionary *state) {
     if (switchedToUntitled && browserAllows && [self pageSyncEnabled] && [self pageControlIsFrontmost]) {
         // 切到另一段不上报标题的视频：立即读一次页面标题/状态填上
         self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
-        [self syncPageStateFromCurrentTab:NO];
+        [self syncPageStateFromCurrentTab:YES];
     }
     [self updateStatusItemAppearance];
+    if (!projectBridgeActive && !justSought && self.positionAnchorAt > 0 && self.playing &&
+        fabs(position - [self interpolatedPosition]) > 1.0) {
+        // 系统进度外部跳变：位置已用系统新值，仅标记歌词动画立即重锚
+        clockJumped = YES;
+    }
+    // 系统数据每轮到达立即刷新进度条，不等 0.5s 定时器
+    [self updateBarProgress];
+    if (self.popover.isShown) [self updatePopoverProgress];
     if (clockJumped) {
         // 外部 seek（例如在播放器里点后面一句歌词）：两处歌词立即跳到新位置
         [self.popoverLyrics resetProgressAnimation];
@@ -7711,6 +7985,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     SendMediaCommand(2, nil);
     self.playing = !self.playing;
     self.pagePlaying = self.playing;
+    self.pagePlayingUpdatedAt = now;
+    self.pendingPagePauseAt = 0;
     self.lastPlaying = self.playing;
     self.lastPlayToggleAt = now;
     self.pausedProbeInterval = 5.0;
@@ -7728,6 +8004,8 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         SendMediaCommand(restore, nil);
         self.playing = initial;
         self.pagePlaying = initial;
+        self.pagePlayingUpdatedAt = now;
+        self.pendingPagePauseAt = 0;
         self.lastPlaying = initial;
         self.lastPlayToggleAt = now;
         [self updatePlayButtonState];
@@ -8290,43 +8568,102 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     }];
 }
 
-// 反读当前标签页的倍速和播放状态；rate == 0 的站点靠它修正播放/暂停
+// 在 Now Playing 对应的会话标签里执行 PageStateJS（按标题/系统时长归属，不读无关当前标签，不抢焦点）
+- (void)runSessionPageProbeWithCompletion:(void (^)(NSString *result))completion {
+    NSString *bundleID = [self pageControlBundleID];
+    NSDictionary *info = BrowserInfo(bundleID);
+    BrowserJSDialect dialect = BrowserDialectFor(bundleID);
+    if (!info || dialect == BrowserJSDialectNone || [self.jsUnsupportedBrowsers containsObject:bundleID] ||
+        ![self appIsRunningWithBundleID:bundleID]) {
+        if (completion) completion(nil);
+        return;
+    }
+    NSString *appName = info[@"name"];
+    double dur = self.lastRawMRDuration > 0 ? self.lastRawMRDuration : self.duration;
+    NSString *source = SessionTabScript(appName, dialect, self.titleText ?: @"", dur, PageStateJS());
+    dispatch_async(self.browserJSQueue, ^{
+        // 不占用 compiledScriptForSource 的小缓存（源码含动态标题与时长），与 switchEpisode 一致独立编译
+        NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
+        NSDictionary *error = nil;
+        NSAppleEventDescriptor *desc = [script executeAndReturnError:&error];
+        NSString *value = desc.stringValue;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !desc) {
+                if (completion) completion(nil);
+                return;
+            }
+            if (completion) completion(value ?: @"");
+        });
+    });
+}
+
+// 会话页面探测与页面状态同步（仅作用于归属匹配的会话标签）
 - (void)syncPageStateFromCurrentTab:(BOOL)usePagePlaying {
     if (self.pageStateSyncInFlight) return;
     self.pageStateSyncInFlight = YES;
-    // 用 pageGeneration 而不是 artworkGeneration：封面 ID 补齐/变化不应作废在途倍速与分集读取
     NSUInteger generation = self.pageGeneration;
-    [self runBrowserJS:PageStateJS() allTabs:NO userInitiated:NO completion:^(NSString *result) {
+    [self runSessionPageProbeWithCompletion:^(NSString *result) {
         self.pageStateSyncInFlight = NO;
-        if (generation != self.pageGeneration) return;
-        if (!result) {
-            // JS 通道不可用（如未允许 Apple 事件 JS）：拉长间隔降低重试频率，不篡改 lastPageSyncAt 时间戳
+        if (!result || [result isEqualToString:@"probe_error"]) {
+            self.sessionTabClosedCount = 0;
             self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 15.0);
             return;
         }
+        if ([result isEqualToString:@"ambiguous"]) {
+            // 多个无关标签都在播且无法归属：不改标题/时长/状态，也不误清
+            self.sessionTabClosedCount = 0;
+            return;
+        }
+        if (generation != self.pageGeneration) {
+            self.sessionTabClosedCount = 0;
+            return;
+        }
+        if ([result isEqualToString:@"tab_closed"]) {
+            self.sessionTabClosedCount += 1;
+            if (self.sessionTabClosedCount < 2) {
+                // 隔 1 秒复查第二次，排除切集换源时 video 时长尚未就绪的瞬态
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (self.terminating || self.closedSessionProvenGone || !self.hasMedia) return;
+                    self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
+                    [self syncPageStateFromCurrentTab:YES];
+                });
+                return;
+            }
+            self.sessionTabClosedCount = 0;
+            self.closedSessionProvenGone = YES;
+            Log(@"session tab closed: clearing stale Now Playing (\"%@\")", self.titleText ?: @"");
+            self.hasMedia = NO;
+            self.missCount = 3;
+            self.pageGeneration += 1;
+            [self clearDisplayedMediaState];
+            [self refreshFastTimer];
+            [self scheduleMainTimerWithInterval:[self desiredPollInterval]];
+            return;
+        }
+
+        self.sessionTabClosedCount = 0;
+        if (self.closedSessionProvenGone) {
+            // 页面探测重新找到了会话标签（用户新开了视频）：解除抑制并立即重查系统媒体
+            self.closedSessionProvenGone = NO;
+            [self poll];
+        }
         if (!result.length || [result isEqualToString:@"none"]) {
-            // 页面上没有可读媒体元素：同样逐次退避，暂停探测也按 5→10→20→30s 退避
             if (!usePagePlaying && !self.popover.isShown) {
                 self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 10.0);
             }
             if (usePagePlaying) {
                 self.pausedProbeInterval = MIN(self.pausedProbeInterval * 2.0, 30.0);
             }
-            // 只在系统仍报“播放中”时去全标签校验僵尸会话；暂停状态不反复扫标签误伤合法暂停会话
-            if (self.playing) {
-                [self verifyNowPlayingSessionAgainstPageForce:NO];
-            }
             return;
         }
         self.pageMissingProbeCount = 0;
         BOOL changed = [self applyPageStateResult:result usePagePlaying:usePagePlaying];
         if (usePagePlaying) {
-            // 暂停探测没有变化就逐次退避，最多 30 秒；有变化立即恢复 5 秒
             self.pausedProbeInterval = changed ? 5.0 : MIN(self.pausedProbeInterval * 2.0, 30.0);
         } else if (changed) {
             self.pageSyncInterval = 2.0;
         } else if (!self.popover.isShown) {
-            // 连续没有倍速变化：2 → 3 → 4.5 → … → 10 秒，用户操作后立即回到 2 秒
             self.pageSyncInterval = MIN(self.pageSyncInterval * 1.5, 10.0);
         }
     }];
@@ -8336,48 +8673,17 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 // 时间轴冻结却仍报“播放中”。这类会话在目标浏览器的所有标签页里都已经没有任何媒体。
 // 只在浏览器前台、熄屏唤醒、应用/浏览器重新激活时校验，不新增后台轮询
 - (void)verifyNowPlayingSessionAgainstPageForce:(BOOL)force {
-    if (!self.hasMedia || self.pageProbeInFlight) return;
+    if (!self.hasMedia || self.pageStateSyncInFlight) return;
     if (![self browserMediaSource]) return;
     NSString *bundleID = [self pageControlBundleID];
     if (!bundleID.length || ![self appIsRunningWithBundleID:bundleID]) return;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    // 连续两次判断才会清理，强制校验之间也留出最小间隔，避免重复触发
-    if (now - self.lastPageProbeAt < (force ? 2.0 : 8.0)) return;
+    if (now - self.lastPageProbeAt < (force ? 1.5 : 5.0)) return;
     if (!force && ![self pageControlIsFrontmost]) return;
     self.lastPageProbeAt = now;
-    self.pageProbeInFlight = YES;
-    NSString *key = self.currentSessionKey;
-    [self runBrowserJS:PageMediaScanJS() allTabs:YES userInitiated:NO completion:^(NSString *result) {
-        self.pageProbeInFlight = NO;
-        // JS 通道不可用：判断不了，别乱清
-        if (!result) {
-            self.pageMissingProbeCount = 0;
-            return;
-        }
-        // 结果回来前会话已经变化：这次结论作废
-        if (!self.hasMedia || !key.length || ![key isEqualToString:self.currentSessionKey ?: @""]) {
-            self.pageMissingProbeCount = 0;
-            return;
-        }
-        BOOL none = [result isEqualToString:@"none"];
-        self.pageMissingProbeCount = none ? self.pageMissingProbeCount + 1 : 0;
-        if (self.pageMissingProbeCount < 2) {
-            // 唤醒/激活时的强制校验通常只跑一遍：补一次确认再下结论
-            if (none && force) {
-                // 间隔要大于上面的最小强制间隔，否则这次补验会被直接挡掉
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    [self verifyNowPlayingSessionAgainstPageForce:YES];
-                });
-            }
-            return;
-        }
-        self.pageMissingProbeCount = 0;
-        Log(@"stale now playing session: no media in %@ (\"%@\")",
-            bundleID, self.titleText ?: @"");
-        self.staleSessionKey = self.currentSessionKey;
-        [self poll];
-    }];
+    self.lastPageSyncAt = now;
+    // 统一走按会话归属标签的精准探测（不再用“任意标签有 video 标签就算存活”的粗判）
+    [self syncPageStateFromCurrentTab:YES];
 }
 
 // 系统元数据没有标题时用页面标题兜底：当前标题为空，或当前标题本身也是页面兜底时可更新；系统标题不覆盖
@@ -8406,20 +8712,14 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 }
 
 - (BOOL)applyPageStateResult:(NSString *)result usePagePlaying:(BOOL)usePagePlaying {
+    // PageStateJS 格式：rate|playing|host|currentTime|duration|epochMs|pageTitle|partTitle
     NSArray<NSString *> *parts = [result componentsSeparatedByString:@"|"];
-    if (parts.count < 6) return NO;
+    if (parts.count < 8) return NO;
+    NSUInteger titleEnd = parts.count - 1;
+    [self applyPagePartTitle:parts.lastObject];
 
-    // 最后一个字段是当前分集标题（多 P / 合集）；页面标题本身可能带 "|"，
-    // 标题区域要排除这个尾字段
-    BOOL hasPartTitle = parts.count >= 7;
-    NSUInteger titleEnd = hasPartTitle ? parts.count - 1 : parts.count;
-    if (hasPartTitle) {
-        [self applyPagePartTitle:parts.lastObject];
-    }
-
-    // 系统元数据缺标题时用页面标题兜底：播放或暂停的视频标题都有效（暂停时同样需要恢复标题）
-    if (titleEnd > 5) {
-        NSString *pageTitle = [[parts subarrayWithRange:NSMakeRange(5, titleEnd - 5)]
+    if (titleEnd > 6) {
+        NSString *pageTitle = [[parts subarrayWithRange:NSMakeRange(6, titleEnd - 6)]
                                   componentsJoinedByString:@"|"];
         [self adoptPageTitle:pageTitle];
     }
@@ -8432,10 +8732,21 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
         changed = YES;
     }
 
-    // 页面带回了 currentTime 和浏览器时间戳：补到“现在”后估算系统时间轴的偏差。
-    // 只用于歌词校准，进度条仍按系统位置走，避免两个时钟互相拉扯
+    // 缓存当前主 video 的真实位置/时长（用于核对系统快照是否绑到了别的 <video>）；不直接在这里改播放位置
     double pageTime = [parts[3] doubleValue];
-    double pageEpochMs = [parts[4] doubleValue];
+    double pageDuration = [parts[4] doubleValue];
+    double pageEpochMs = [parts[5] doubleValue];
+    NSTimeInterval sampleNow = [NSDate timeIntervalSinceReferenceDate];
+    if (isfinite(pageTime) && pageTime >= 0 &&
+        !(self.lastSeekAt > 0 && sampleNow - self.lastSeekAt < 1.5)) {
+        self.pageMainTime = pageTime;
+        self.pageMainTimeAt = sampleNow;
+        self.pageMainPlaying = [parts[1] isEqualToString:@"playing"];
+        if (isfinite(pageDuration) && pageDuration > 0) self.pageMainDuration = pageDuration;
+    } else if (isfinite(pageDuration) && pageDuration > 0) {
+        self.pageMainDuration = pageDuration;
+    }
+    [self applyPageMainClockNow];
     if (isfinite(pageTime) && pageEpochMs > 0) {
         double since = ([[NSDate date] timeIntervalSince1970] * 1000.0 - pageEpochMs) / 1000.0;
         if (since >= -1.0 && since < 30.0) {
@@ -8447,17 +8758,50 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     }
 
     if (!usePagePlaying) return changed;
-    BOOL playing = [parts[1] isEqualToString:@"playing"];
-    if (playing == self.pagePlaying) return changed;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     // 用户刚点过播放/暂停，先保留乐观图标，避免页面状态回传慢造成闪烁；
     // seek 后播放器通常短暂报告 paused，也不要在 1.5 秒内跟着翻转
-    if ([NSDate timeIntervalSinceReferenceDate] - self.lastPlayToggleAt < 1.5) return changed;
-    if ([NSDate timeIntervalSinceReferenceDate] - self.lastSeekAt < 1.5) return changed;
+    if (now - self.lastPlayToggleAt < 1.5) return changed;
+    if (now - self.lastSeekAt < 1.5) return changed;
 
+    BOOL playing = [parts[1] isEqualToString:@"playing"];
+    if (!playing && self.pagePlaying && self.playing) {
+        // 自动连播/切集间隙页面可能短暂全部 video paused：隔 0.8s 复查一次，
+        // 连续两次都是 paused 才翻成暂停，避免抖音切下一集时按钮闪成暂停
+        if (self.pendingPagePauseAt <= 0 || now - self.pendingPagePauseAt >= 5.0) {
+            self.pendingPagePauseAt = now;
+            NSUInteger generation = self.pageGeneration;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (self.terminating || self.pendingPagePauseAt <= 0) return;
+                if (generation != self.pageGeneration) {
+                    self.pendingPagePauseAt = 0;
+                    return;
+                }
+                if (!self.hasMedia || ![self browserMediaSource]) return;
+                self.lastPageSyncAt = [NSDate timeIntervalSinceReferenceDate];
+                [self syncPageStateFromCurrentTab:YES];
+            });
+            return changed;
+        }
+    }
+    self.pendingPagePauseAt = 0;
+    BOOL firstPagePlayingSample = self.pagePlayingUpdatedAt <= 0;
     self.pagePlaying = playing;
+    self.pagePlayingUpdatedAt = now;
+    if (playing == self.playing) {
+        if (firstPagePlayingSample) {
+            Log(@"page playing=%@ (initial)", playing ? @"yes" : @"no");
+        }
+        return changed;
+    }
+
     self.playing = playing;
     self.lastPlaying = playing;
+    self.pausedProbeInterval = 5.0;
     [self updatePlayButtonState];
+    [self updateLyricsDisplay];
+    [self refreshFastTimer];
     if (self.popover.isShown) {
         [self updatePopover];
     }
@@ -8621,6 +8965,13 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
 
 - (void)switchEpisode:(NSButton *)sender {
     BOOL forward = sender.tag > 0;
+    NSTimeInterval switchNow = [NSDate timeIntervalSinceReferenceDate];
+    self.lastTrackSwitchAt = switchNow;
+    if ([self browserMediaSource]) {
+        // 用户主动连点切集：每次都强制进入过渡重置，不被自动信号的去抖拦截
+        self.lastClockResetAt = 0;
+        [self resetClockForTrackSwitchAt:switchNow];
+    }
     NSString *js = EpisodeJS(forward);
 
     // 在系统 Now Playing 对应的标签页里点按钮，而不是浏览器当前标签页；
@@ -8687,7 +9038,7 @@ static BOOL LyricsTitleLooksLikeCompilation(NSString *title) {
     Log(@"app became active (minimized=%d presented=%d)", self.userCollapsed, self.presented);
     // 应用被激活说明显示器已经点亮：兜底恢复熄屏时停掉的轮询
     [self resumeAfterDisplayWake];
-    // 熄屏期间视频可能已经被关掉：激活时校验一次僵尸会话（PageMediaScanJS 命中媒体即提前返回，不做无谓全扫）
+    // 熄屏或激活期间视频标签可能已经被关掉：激活时按会话归属校验一次僵尸会话
     [self verifyNowPlayingSessionAgainstPageForce:YES];
     self.pausedProbeInterval = 5.0;
     self.pageSyncInterval = 2.0;
